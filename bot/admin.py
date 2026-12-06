@@ -102,6 +102,7 @@ async def show(target: Message | CallbackQuery, text: str, kb: InlineKeyboardMar
     await target.answer(text, reply_markup=kb)
 
 
+@router.message(F.text == "👥 Пользователи")
 @router.message(Command("users"))
 async def users_cmd(message: Message, store: Store) -> None:
     total = store.count_users()[0]

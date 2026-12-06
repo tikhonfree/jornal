@@ -13,7 +13,8 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import CallbackQuery, ErrorEvent, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import admin as admin_panel, journal_bot
@@ -166,8 +167,12 @@ def help_text(cfg: Config, user_id: int) -> str:
 
 @base.message(CommandStart())
 @base.message(Command("help"))
-async def start(message: Message, cfg: Config) -> None:
-    await message.answer(help_text(cfg, message.from_user.id))
+@base.message(F.text == journal_bot.BTN_HELP)
+async def start(message: Message, cfg: Config, hub: JournalHub) -> None:
+    await message.answer(
+        help_text(cfg, message.from_user.id),
+        reply_markup=journal_bot.keyboard_for(message, cfg, hub),
+    )
 
 
 @base.message(Command("cancel"))
@@ -308,8 +313,35 @@ async def apply_own_text(message: Message, state: FSMContext, bot: Bot, cfg: Con
 
 
 @fallback_router.message()
-async def fallback(message: Message, cfg: Config) -> None:
-    await message.answer("Не понял команду.\n\n" + help_text(cfg, message.from_user.id))
+async def fallback(message: Message, cfg: Config, hub: JournalHub) -> None:
+    await message.answer(
+        "Не понял. Нажмите кнопку внизу 👇 или /help.",
+        reply_markup=journal_bot.keyboard_for(message, cfg, hub),
+    )
+
+
+@fallback_router.errors()
+async def unexpected_error(event: ErrorEvent) -> None:
+    """Любая неожиданная ошибка: пишем в лог и честно говорим пользователю, а не молчим."""
+    exc = event.exception
+    log.error("Ошибка при обработке update %s", event.update.update_id, exc_info=exc)
+    text = (
+        "⚠️ Что-то пошло не так, это ошибка бота.\n"
+        f"{type(exc).__name__}: {str(exc)[:300]}\n\n"
+        "Если повторяется — перешлите это сообщение разработчику."
+    )
+    update = event.update
+    if update.callback_query:
+        try:
+            await update.callback_query.answer("⚠️ Ошибка, подробности в чате")
+        except TelegramAPIError:
+            pass
+    message = update.message or (update.callback_query and update.callback_query.message)
+    if message:
+        try:
+            await message.answer(text, parse_mode=None)
+        except TelegramAPIError:
+            pass
 
 
 def build_dispatcher(cfg: Config, store: Store, writer: Writer | None, hub: JournalHub) -> Dispatcher:

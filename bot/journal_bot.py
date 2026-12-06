@@ -26,11 +26,13 @@ from aiogram.types import (
     CallbackQuery,
     ErrorEvent,
     InlineKeyboardMarkup,
+    KeyboardButton,
     LinkPreviewOptions,
     Message,
+    ReplyKeyboardMarkup,
     WebAppInfo,
 )
-from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from cryptography.fernet import Fernet, InvalidToken
 
 from .config import Config
@@ -470,6 +472,107 @@ async def journal_failed(event: ErrorEvent) -> None:
         await message.answer(text, parse_mode=None)
 
 
+# --- Клавиатура внизу экрана: одна кнопка — одно действие -----------------------------------
+
+BTN_HW = "📝 Домашки"
+BTN_TOMORROW = "🌙 На завтра"
+BTN_SCHEDULE = "📅 Расписание"
+BTN_MARKS = "⭐ Оценки"
+BTN_MENU = "📚 Меню журнала"
+BTN_SETTINGS = "⚙️ Уведомления"
+BTN_SITE = "🌐 Сайт журнала"
+BTN_LOGIN = "🔐 Войти в журнал"
+BTN_HELP = "❓ Помощь"
+BTN_USERS = "👥 Пользователи"
+
+
+def main_keyboard(cfg: Config, user_id: int, logged_in: bool) -> ReplyKeyboardMarkup:
+    kb = ReplyKeyboardBuilder()
+    sizes = []
+    if logged_in:
+        kb.button(text=BTN_HW)
+        kb.button(text=BTN_TOMORROW)
+        kb.button(text=BTN_SCHEDULE)
+        kb.button(text=BTN_MARKS)
+        kb.button(text=BTN_MENU)
+        kb.button(text=BTN_SETTINGS)
+        sizes += [2, 2, 2]
+    else:
+        kb.button(text=BTN_LOGIN)
+        sizes.append(1)
+    last = []
+    if cfg.journal_webapp_url:
+        kb.add(KeyboardButton(text=BTN_SITE, web_app=WebAppInfo(url=cfg.journal_webapp_url)))
+        last.append(1)
+    if cfg.is_admin(user_id):
+        kb.button(text=BTN_USERS)
+        last.append(1)
+    kb.button(text=BTN_HELP)
+    last.append(1)
+    kb.adjust(*sizes, len(last))
+    return kb.as_markup(resize_keyboard=True, is_persistent=True, input_field_placeholder="Выберите кнопку внизу")
+
+
+def keyboard_for(message: Message, cfg: Config, hub: JournalHub) -> ReplyKeyboardMarkup | None:
+    """Клавиатура только в личке: в группе она мешала бы всем участникам."""
+    if message.chat.type != ChatType.PRIVATE or not cfg.can_use_journal(message.from_user.id):
+        return None
+    return main_keyboard(cfg, message.from_user.id, hub.client(message.from_user.id) is not None)
+
+
+# Эти кнопки срабатывают в любой момент, даже посреди сдачи работы или входа:
+# нажатие отменяет начатое и выполняет команду.
+@router.message(F.text == BTN_HW)
+async def kb_hw(message: Message, state: FSMContext, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        await send_list(message, hub, client, HOMEWORK, CURRENT, 1)
+
+
+@router.message(F.text == BTN_TOMORROW)
+async def kb_tomorrow(message: Message, state: FSMContext, cfg: Config, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        text, kb, _ = await build_tomorrow(client, cfg, hub, message.from_user.id)
+        await show(message, text, kb)
+
+
+@router.message(F.text == BTN_SCHEDULE)
+async def kb_schedule(message: Message, state: FSMContext, cfg: Config, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        await send_schedule(message, client, cfg, 0)
+
+
+@router.message(F.text == BTN_MARKS)
+async def kb_marks(message: Message, state: FSMContext, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        await send_marks(message, client)
+
+
+@router.message(F.text == BTN_MENU)
+async def kb_menu(message: Message, state: FSMContext, cfg: Config, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        await send_menu(message, client, HOMEWORK, cfg, hub)
+
+
+@router.message(F.text == BTN_SETTINGS)
+async def kb_settings(message: Message, state: FSMContext, cfg: Config, store: Store, hub: JournalHub) -> None:
+    await state.clear()
+    if await require_client(message, hub):
+        await show(message, settings_text(cfg), user_settings_keyboard(store, message.from_user.id))
+
+
+@router.message(F.text == BTN_LOGIN)
+async def kb_login(message: Message, state: FSMContext) -> None:
+    if message.chat.type != ChatType.PRIVATE:
+        await message.answer("Входить в журнал можно только в личке с ботом.")
+        return
+    await login_start(message, state)
+
+
 # --- Вход и выход --------------------------------------------------------------------------
 
 
@@ -485,10 +588,13 @@ async def login_start(message: Message, state: FSMContext) -> None:
 
 
 @router.message(Command("logout"))
-async def logout_cmd(message: Message, state: FSMContext, hub: JournalHub) -> None:
+async def logout_cmd(message: Message, state: FSMContext, cfg: Config, hub: JournalHub) -> None:
     await state.clear()
     hub.logout(message.from_user.id)
-    await message.answer("🚪 Вы вышли из журнала, логин и пароль удалены из бота.")
+    await message.answer(
+        "🚪 Вы вышли из журнала, логин и пароль удалены из бота.",
+        reply_markup=keyboard_for(message, cfg, hub),
+    )
 
 
 @router.message(StateFilter(JournalLogin.username), F.text, ~F.text.startswith("/"))
@@ -515,17 +621,24 @@ async def login_password(message: Message, state: FSMContext, cfg: Config, hub: 
     await wait.delete()
     await message.answer(
         "✅ Готово! Пароль сохранён в зашифрованном виде — бот сам продлевает вход.\n"
-        "Уведомления о новых ДЗ и оценках включены, настроить — /settings."
+        "Уведомления о новых ДЗ и оценках включены, настроить — «⚙️ Уведомления».\n\n"
+        "👇 Внизу появились кнопки: домашки, что на завтра, расписание, оценки.",
+        reply_markup=keyboard_for(message, cfg, hub),
     )
     await send_menu(message, client, HOMEWORK, cfg, hub)
 
 
 @router.callback_query(F.data == "j:out")
-async def logout_button(callback: CallbackQuery, state: FSMContext, hub: JournalHub) -> None:
+async def logout_button(callback: CallbackQuery, state: FSMContext, cfg: Config, hub: JournalHub) -> None:
     await state.clear()
     hub.logout(callback.from_user.id)
-    await show(callback, "🚪 Вы вышли из журнала, логин и пароль удалены из бота.\nВойти снова: /login")
     await callback.answer()
+    await show(callback, "🚪 Вы вышли из журнала, логин и пароль удалены из бота.")
+    if isinstance(callback.message, Message) and callback.message.chat.type == ChatType.PRIVATE:
+        await callback.message.answer(
+            "Войти снова — кнопка «🔐 Войти в журнал».",
+            reply_markup=main_keyboard(cfg, callback.from_user.id, False),
+        )
 
 
 # --- Меню и списки ----------------------------------------------------------------------------
@@ -833,6 +946,10 @@ async def channel_publish(callback: CallbackQuery, bot: Bot, cfg: Config, hub: J
 WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
 
 
+def lesson_subject(lesson: dict) -> str:
+    return str(lesson.get("subject_name") or lesson.get("spec_name") or lesson.get("name") or "")
+
+
 async def send_schedule(target: Message | CallbackQuery, client: JournalClient, cfg: Config, offset: int) -> None:
     day = datetime.now(ZoneInfo(cfg.timezone)).date() + timedelta(days=offset)
     lessons = await client.schedule(day)
@@ -844,7 +961,7 @@ async def send_schedule(target: Message | CallbackQuery, client: JournalClient, 
     for lesson in lessons:
         start = str(lesson.get("started_at") or "")[:5]
         end = str(lesson.get("finished_at") or "")[:5]
-        row = f"<b>{clean(lesson.get('lesson'))}. {start}–{end}</b> {clean(lesson.get('subject_name'), 100)}"
+        row = f"<b>{clean(lesson.get('lesson'))}. {start}–{end}</b> {clean(lesson_subject(lesson), 100)}"
         extra = [clean(lesson.get(k), 60) for k in ("teacher_name", "room_name") if lesson.get(k)]
         if extra:
             row += "\n    " + " · ".join(extra)
@@ -911,7 +1028,7 @@ async def build_tomorrow(
         pending += [(item, type_) for item in items]
         overdue += len(await all_homework(client, OVERDUE, type_, max_pages=3))
 
-    subjects = [str(lesson.get("subject_name") or "") for lesson in lessons]
+    subjects = [lesson_subject(lesson) for lesson in lessons]
     due, for_lessons = [], []
     for item, type_ in pending:
         deadline = parse_date(item.get("completion_time"))
@@ -934,7 +1051,7 @@ async def build_tomorrow(
             room = f" · {clean(lesson.get('room_name'), 30)}" if lesson.get("room_name") else ""
             lines.append(
                 f"{clean(lesson.get('lesson'))}. {str(lesson.get('started_at') or '')[:5]} "
-                f"{clean(lesson.get('subject_name'), 80)}{room}"
+                f"{clean(lesson_subject(lesson), 80)}{room}"
             )
     else:
         lines.append("\n📅 Уроков нет 🎉")
@@ -1262,7 +1379,7 @@ async def send_digests(bot: Bot, cfg: Config, store: Store, hub: JournalHub, now
 
 
 async def set_commands(bot: Bot, cfg: Config) -> None:
-    from aiogram.types import BotCommand, BotCommandScopeChat, MenuButtonWebApp
+    from aiogram.types import BotCommand, BotCommandScopeChat, MenuButtonCommands
 
     commands = [
         BotCommand(command="journal", description="Электронный журнал"),
@@ -1288,8 +1405,6 @@ async def set_commands(bot: Bot, cfg: Config) -> None:
         except TelegramAPIError as e:
             # Админ ещё не писал боту — Telegram не знает этот чат.
             log.info("Не удалось задать команды админа %s: %s", admin_id, e)
-    if cfg.journal_webapp_url:
-        # Кнопка слева от поля ввода открывает сайт журнала как мини-приложение.
-        await bot.set_chat_menu_button(
-            menu_button=MenuButtonWebApp(text="Журнал", web_app=WebAppInfo(url=cfg.journal_webapp_url))
-        )
+    # Кнопка слева от поля ввода — обычное меню со списком команд.
+    # Сайт журнала открывается кнопкой «🌐 Сайт журнала» на клавиатуре.
+    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())

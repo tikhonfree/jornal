@@ -74,6 +74,23 @@ def _error_message(status: int, body: Any) -> str:
     return f"Журнал ответил ошибкой {status}" + (f": {text}" if text else "")
 
 
+def _as_list(body: Any) -> list:
+    """Журнал отдаёт списки по-разному: [..], {"data": [..]} или {"0": {..}, "1": {..}}."""
+    if isinstance(body, list):
+        return body
+    if isinstance(body, dict):
+        if isinstance(body.get("data"), list):
+            return body["data"]
+        items: list = []
+        for value in body.values():
+            if isinstance(value, dict):
+                items.append(value)
+            elif isinstance(value, list):
+                items += value
+        return items
+    return []
+
+
 async def _read_json(resp: aiohttp.ClientResponse) -> Any:
     try:
         return await resp.json(content_type=None)
@@ -254,13 +271,36 @@ class JournalClient:
     # --- Расписание и оценки -------------------------------------------------------
 
     async def schedule(self, day: date) -> list[dict]:
-        body = await self._request(
-            "GET", "schedule/operations/get-by-date", params={"date_filter": day.isoformat()}
+        iso = day.isoformat()
+        try:
+            body = await self._request(
+                "GET", "schedule/operations/get-by-date", params={"date_filter": iso}
+            )
+        except AuthError:
+            raise
+        except JournalError as e:
+            # Запасной адрес: тот же журнал отдаёт расписание и за диапазон дат.
+            log.warning("schedule/get-by-date не сработал (%s), пробую get-by-date-range", e)
+            body = await self._request(
+                "GET",
+                "schedule/operations/get-by-date-range",
+                params={"date_start": iso, "date_end": iso},
+            )
+        lessons = [
+            x
+            for x in _as_list(body)
+            if isinstance(x, dict) and (not x.get("date") or str(x["date"])[:10] == iso)
+        ]
+        log.info(
+            "Расписание на %s: %d уроков, поля: %s",
+            iso,
+            len(lessons),
+            sorted(lessons[0]) if lessons else type(body).__name__,
         )
-        lessons = body if isinstance(body, list) else []
         return sorted(
-            (x for x in lessons if isinstance(x, dict)),
-            key=lambda x: (x.get("lesson") or 0, x.get("started_at") or ""),
+            lessons,
+            # Номер урока бывает и числом, и строкой — сортируем как текст с ведущими нулями.
+            key=lambda x: (str(x.get("lesson") or "").zfill(3), str(x.get("started_at") or "")),
         )
 
     async def visits(self) -> list[dict]:
