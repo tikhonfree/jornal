@@ -28,6 +28,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     LinkPreviewOptions,
     Message,
+    WebAppInfo,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from cryptography.fernet import Fernet, InvalidToken
@@ -172,7 +173,16 @@ class JournalHub:
         self.store.save_journal_account(user_id, client.username, self.vault.encrypt(password))
         self._clients[user_id] = client
         self.auth_warned.discard(user_id)
+        await self.update_profile(user_id, client)
         return client
+
+    async def update_profile(self, user_id: int, client: JournalClient) -> None:
+        """ФИО и группа из журнала — чтобы админ видел, кто есть кто."""
+        try:
+            info = await client.user_info()
+        except JournalError:
+            return
+        self.store.set_journal_profile(user_id, info.get("full_name"), info.get("group_name"))
 
     def logout(self, user_id: int) -> None:
         self.store.delete_journal_account(user_id)
@@ -295,7 +305,17 @@ def channel_text(item: dict) -> str:
 # --- Клавиатуры ---------------------------------------------------------------------------
 
 
-def menu_keyboard(type_: int, counts: dict[int, int]) -> InlineKeyboardMarkup:
+def site_button(kb: InlineKeyboardBuilder, cfg: Config, private: bool) -> None:
+    """Сайт журнала внутри Telegram (мини-приложение); в группах — обычная ссылка."""
+    if not cfg.journal_webapp_url:
+        return
+    if private:
+        kb.button(text="🌐 Открыть сайт журнала", web_app=WebAppInfo(url=cfg.journal_webapp_url))
+    else:
+        kb.button(text="🌐 Открыть сайт журнала", url=cfg.journal_webapp_url)
+
+
+def menu_keyboard(type_: int, counts: dict[int, int], cfg: Config, private: bool) -> InlineKeyboardMarkup:
     def label(status: int) -> str:
         n = counts.get(status)
         return STATUS_TITLES[status] + (f" ({n})" if n is not None else "")
@@ -311,8 +331,9 @@ def menu_keyboard(type_: int, counts: dict[int, int]) -> InlineKeyboardMarkup:
     kb.button(text="⭐ Оценки", callback_data="j:mk")
     kb.button(text="⚙️ Уведомления", callback_data="j:set")
     kb.button(text="🔄 Обновить", callback_data=f"j:m:{type_}")
+    site_button(kb, cfg, private)
     kb.button(text="🚪 Выйти из журнала", callback_data="j:out")
-    kb.adjust(2, 2, 1, 2, 2, 1)
+    kb.adjust(2, 2, 1, 2, 2, *([1] if cfg.journal_webapp_url else []), 1)
     return kb.as_markup()
 
 
@@ -421,7 +442,9 @@ async def journal_failed(event: ErrorEvent) -> None:
 async def login_start(message: Message, state: FSMContext) -> None:
     await state.set_state(JournalLogin.username)
     await message.answer(
-        "Введите логин от электронного журнала (тот же, что на journal.top-academy.ru).\n"
+        "Введите логин от электронного журнала (тот же, что на journal.top-academy.ru).\n\n"
+        "🔒 Пароль хранится зашифрованным и никому не показывается. Администратор бота "
+        "видит только ваше имя в Telegram, логин, ФИО и группу — не пароль и не оценки.\n"
         "/cancel — отмена."
     )
 
@@ -441,7 +464,7 @@ async def login_username(message: Message, state: FSMContext) -> None:
 
 
 @router.message(StateFilter(JournalLogin.password), F.text, ~F.text.startswith("/"))
-async def login_password(message: Message, state: FSMContext, hub: JournalHub) -> None:
+async def login_password(message: Message, state: FSMContext, cfg: Config, hub: JournalHub) -> None:
     username = (await state.get_data())["username"]
     await state.clear()
     try:
@@ -459,7 +482,7 @@ async def login_password(message: Message, state: FSMContext, hub: JournalHub) -
         "✅ Готово! Пароль сохранён в зашифрованном виде — бот сам продлевает вход.\n"
         "Уведомления о новых ДЗ и оценках включены, настроить — /settings."
     )
-    await send_menu(message, client, HOMEWORK)
+    await send_menu(message, client, HOMEWORK, cfg, hub)
 
 
 @router.callback_query(F.data == "j:out")
@@ -473,26 +496,44 @@ async def logout_button(callback: CallbackQuery, state: FSMContext, hub: Journal
 # --- Меню и списки ----------------------------------------------------------------------------
 
 
-async def send_menu(target: Message | CallbackQuery, client: JournalClient, type_: int) -> None:
+async def send_menu(
+    target: Message | CallbackQuery, client: JournalClient, type_: int, cfg: Config, hub: JournalHub
+) -> None:
     info = await client.user_info()
     counts = await client.homework_counts(type_)
+    hub.store.set_journal_profile(target.from_user.id, info.get("full_name"), info.get("group_name"))
     who = " · ".join(clean(x) for x in (info.get("full_name"), info.get("group_name")) if x)
     text = f"📚 <b>Электронный журнал</b>\n{who}\n\nРаздел: <b>{TYPE_TITLES[type_]}</b>"
-    await show(target, text, menu_keyboard(type_, counts))
+    chat = target.message.chat if isinstance(target, CallbackQuery) else target.chat
+    await show(target, text, menu_keyboard(type_, counts, cfg, chat.type == ChatType.PRIVATE))
 
 
 @router.message(Command("journal", "menu"))
-async def menu_cmd(message: Message, state: FSMContext, hub: JournalHub) -> None:
+async def menu_cmd(message: Message, state: FSMContext, cfg: Config, hub: JournalHub) -> None:
     await state.clear()
     if client := await require_client(message, hub):
-        await send_menu(message, client, HOMEWORK)
+        await send_menu(message, client, HOMEWORK, cfg, hub)
+
+
+@router.message(Command("site"))
+async def site_cmd(message: Message, cfg: Config) -> None:
+    if not cfg.journal_webapp_url:
+        await message.answer("Ссылка на сайт журнала не настроена (JOURNAL_WEBAPP_URL).")
+        return
+    kb = InlineKeyboardBuilder()
+    site_button(kb, cfg, message.chat.type == ChatType.PRIVATE)
+    await message.answer(
+        "🌐 Сайт журнала откроется прямо в Telegram. Войти там нужно отдельно — "
+        "это обычный сайт академии, бот туда ничего не передаёт.",
+        reply_markup=kb.as_markup(),
+    )
 
 
 @router.callback_query(F.data.startswith("j:m:"))
-async def menu_button(callback: CallbackQuery, hub: JournalHub) -> None:
+async def menu_button(callback: CallbackQuery, cfg: Config, hub: JournalHub) -> None:
     if client := await require_client(callback, hub):
         await callback.answer()
-        await send_menu(callback, client, int(callback.data.split(":")[2]))
+        await send_menu(callback, client, int(callback.data.split(":")[2]), cfg, hub)
 
 
 async def send_list(
@@ -994,7 +1035,7 @@ async def watcher(bot: Bot, cfg: Config, store: Store, hub: JournalHub) -> None:
     await asyncio.sleep(20)
     while True:
         for user_id in store.journal_user_ids():
-            if not cfg.can_use_journal(user_id):
+            if not cfg.can_use_journal(user_id) or (store.is_blocked(user_id) and not cfg.is_admin(user_id)):
                 continue
             try:
                 await check_user(bot, cfg, store, hub, user_id)
@@ -1014,7 +1055,7 @@ async def watcher(bot: Bot, cfg: Config, store: Store, hub: JournalHub) -> None:
 
 
 async def set_commands(bot: Bot, cfg: Config) -> None:
-    from aiogram.types import BotCommand
+    from aiogram.types import BotCommand, BotCommandScopeChat, MenuButtonWebApp
 
     commands = [
         BotCommand(command="journal", description="Электронный журнал"),
@@ -1029,3 +1070,18 @@ async def set_commands(bot: Bot, cfg: Config) -> None:
         commands.append(BotCommand(command="new", description="Черновик поста для канала"))
     commands.append(BotCommand(command="cancel", description="Отмена"))
     await bot.set_my_commands(commands)
+    admin_commands = commands + [
+        BotCommand(command="users", description="👑 Пользователи бота"),
+        BotCommand(command="find", description="👑 Найти пользователя"),
+    ]
+    for admin_id in cfg.admin_ids:
+        try:
+            await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=admin_id))
+        except TelegramAPIError as e:
+            # Админ ещё не писал боту — Telegram не знает этот чат.
+            log.info("Не удалось задать команды админа %s: %s", admin_id, e)
+    if cfg.journal_webapp_url:
+        # Кнопка слева от поля ввода открывает сайт журнала как мини-приложение.
+        await bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(text="Журнал", web_app=WebAppInfo(url=cfg.journal_webapp_url))
+        )

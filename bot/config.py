@@ -38,6 +38,8 @@ class Config:
     journal_app_key: str
     journal_secret: str
     journal_check_minutes: int
+    # Сайт журнала, который открывается кнопкой-мини-приложением. Пусто — кнопки нет.
+    journal_webapp_url: str
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -47,7 +49,8 @@ class Config:
         times = tuple(
             t.strip() for t in os.getenv("POST_TIMES", "10:00,19:00").split(",") if t.strip()
         )
-        journal_users_raw = os.getenv("JOURNAL_USERS", "").strip()
+        # По умолчанию бот открыт всем; админ может заблокировать любого через /users.
+        journal_users_raw = os.getenv("JOURNAL_USERS", "*").strip()
         return cls(
             telegram_token=token,
             admin_ids=_ids(_required("ADMIN_IDS")),
@@ -66,6 +69,7 @@ class Config:
             # Ключ шифрования паролей в базе. Если не задан — выводится из токена бота.
             journal_secret=os.getenv("JOURNAL_SECRET", "").strip() or token,
             journal_check_minutes=int(os.getenv("JOURNAL_CHECK_MINUTES", "30")),
+            journal_webapp_url=os.getenv("JOURNAL_WEBAPP_URL", "https://journal.top-academy.ru").strip(),
         )
 
     def is_admin(self, user_id: int) -> bool:

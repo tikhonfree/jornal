@@ -16,7 +16,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from . import journal_bot
+from . import admin as admin_panel, journal_bot
 from .config import Config
 from .db import Post, Store
 from .journal_bot import JournalHub
@@ -35,6 +35,12 @@ JOURNAL_HELP = (
     "/logout — выйти и удалить пароль из бота\n\n"
     "В карточке задания можно скачать файл, сдать работу (файл, фото или текст) "
     "и удалить ответ, пока его не проверили."
+)
+
+ADMIN_HELP = (
+    "👑 <b>Администратор</b>\n"
+    "/users — все пользователи бота: карточка, блокировка, отвязка журнала\n"
+    "/find &lt;имя, @username, ID, группа&gt; — найти пользователя"
 )
 
 NEWS_HELP = (
@@ -149,6 +155,8 @@ def help_text(cfg: Config, user_id: int) -> str:
     parts = []
     if cfg.can_use_journal(user_id):
         parts.append(JOURNAL_HELP)
+    if cfg.is_admin(user_id):
+        parts.append(ADMIN_HELP)
     if cfg.is_admin(user_id) and cfg.anthropic_api_key:
         parts.append(NEWS_HELP.format(times=", ".join(cfg.post_times), tz=cfg.timezone))
     parts.append("/cancel — отменить текущее действие")
@@ -303,6 +311,41 @@ async def fallback(message: Message, cfg: Config) -> None:
     await message.answer("Не понял команду.\n\n" + help_text(cfg, message.from_user.id))
 
 
+def build_dispatcher(cfg: Config, store: Store, writer: Writer | None, hub: JournalHub) -> Dispatcher:
+    def allowed(event) -> bool:
+        user = event.from_user
+        return user is not None and (cfg.is_admin(user.id) or cfg.can_use_journal(user.id))
+
+    def is_admin(event) -> bool:
+        return event.from_user is not None and cfg.is_admin(event.from_user.id)
+
+    def journal_user(event) -> bool:
+        return event.from_user is not None and cfg.can_use_journal(event.from_user.id)
+
+    # Чужих пользователей бот молча игнорирует.
+    for r, check in (
+        (base, allowed),
+        (admin_panel.router, is_admin),
+        (router, is_admin),
+        (journal_bot.router, journal_user),
+        (fallback_router, allowed),
+    ):
+        r.message.filter(check)
+        r.callback_query.filter(check)
+
+    dp = Dispatcher(cfg=cfg, store=store, writer=writer, hub=hub)
+    users = admin_panel.UsersMiddleware(cfg, store)
+    dp.message.outer_middleware(users)
+    dp.callback_query.outer_middleware(users)
+    dp.include_router(base)
+    dp.include_router(admin_panel.router)
+    if cfg.journal_enabled:
+        dp.include_router(journal_bot.router)
+    dp.include_router(router)
+    dp.include_router(fallback_router)
+    return dp
+
+
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = Config.from_env()
@@ -314,28 +357,7 @@ async def main() -> None:
     )
     hub = JournalHub(cfg, store)
     bot = Bot(cfg.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-
-    def allowed(event) -> bool:
-        user = event.from_user
-        return user is not None and (cfg.is_admin(user.id) or cfg.can_use_journal(user.id))
-
-    def admin(event) -> bool:
-        return event.from_user is not None and cfg.is_admin(event.from_user.id)
-
-    def journal_user(event) -> bool:
-        return event.from_user is not None and cfg.can_use_journal(event.from_user.id)
-
-    # Чужих пользователей бот молча игнорирует.
-    for r, check in ((base, allowed), (router, admin), (journal_bot.router, journal_user), (fallback_router, allowed)):
-        r.message.filter(check)
-        r.callback_query.filter(check)
-
-    dp = Dispatcher(cfg=cfg, store=store, writer=writer, hub=hub)
-    dp.include_router(base)
-    if cfg.journal_enabled:
-        dp.include_router(journal_bot.router)
-    dp.include_router(router)
-    dp.include_router(fallback_router)
+    dp = build_dispatcher(cfg, store, writer, hub)
 
     await hub.start()
     tasks = []

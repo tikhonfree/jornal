@@ -45,6 +45,21 @@ class Store:
                 PRIMARY KEY (tg_user_id, kind, item_id)
             )"""
         )
+        # Профиль из журнала (ФИО, группа) — для списка пользователей у админа.
+        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(journal_accounts)")}
+        for column in ("full_name", "group_name"):
+            if column not in columns:
+                self.conn.execute(f"ALTER TABLE journal_accounts ADD COLUMN {column} TEXT")
+        self.conn.execute(
+            """CREATE TABLE IF NOT EXISTS bot_users (
+                tg_user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                name TEXT,
+                first_seen INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL,
+                blocked INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
         self.conn.execute(
             """CREATE TABLE IF NOT EXISTS journal_settings (
                 tg_user_id INTEGER NOT NULL,
@@ -151,3 +166,87 @@ class Store:
             "DELETE FROM journal_seen WHERE tg_user_id = ? AND kind = ?", (tg_user_id, kind)
         )
         self.conn.commit()
+
+    def set_journal_profile(self, tg_user_id: int, full_name: str | None, group_name: str | None) -> None:
+        self.conn.execute(
+            "UPDATE journal_accounts SET full_name = ?, group_name = ? WHERE tg_user_id = ?",
+            (full_name, group_name, tg_user_id),
+        )
+        self.conn.commit()
+
+    # --- Пользователи бота ----------------------------------------------------------
+
+    def touch_user(self, tg_user_id: int, username: str | None, name: str) -> None:
+        now = int(time.time())
+        self.conn.execute(
+            """INSERT INTO bot_users (tg_user_id, username, name, first_seen, last_seen)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(tg_user_id) DO UPDATE SET
+                   username = excluded.username, name = excluded.name, last_seen = excluded.last_seen""",
+            (tg_user_id, username, name, now, now),
+        )
+        self.conn.commit()
+
+    def is_blocked(self, tg_user_id: int) -> bool:
+        row = self.conn.execute(
+            "SELECT blocked FROM bot_users WHERE tg_user_id = ?", (tg_user_id,)
+        ).fetchone()
+        return bool(row and row[0])
+
+    def set_blocked(self, tg_user_id: int, blocked: bool) -> None:
+        self.conn.execute(
+            "UPDATE bot_users SET blocked = ? WHERE tg_user_id = ?", (int(blocked), tg_user_id)
+        )
+        self.conn.commit()
+
+    def count_users(self) -> tuple[int, int, int]:
+        """Всего пользователей, из них вошли в журнал, заблокировано."""
+        total, blocked = self.conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(blocked), 0) FROM bot_users"
+        ).fetchone()
+        linked = self.conn.execute("SELECT COUNT(*) FROM journal_accounts").fetchone()[0]
+        return total, linked, blocked
+
+    def list_users(self, offset: int, limit: int) -> list[dict]:
+        rows = self.conn.execute(
+            """SELECT u.tg_user_id, u.username, u.name, u.blocked, a.full_name, a.group_name,
+                      a.username IS NOT NULL
+               FROM bot_users u LEFT JOIN journal_accounts a ON a.tg_user_id = u.tg_user_id
+               ORDER BY u.last_seen DESC LIMIT ? OFFSET ?""",
+            (limit, offset),
+        ).fetchall()
+        keys = ("id", "username", "name", "blocked", "full_name", "group_name", "linked")
+        return [dict(zip(keys, r)) for r in rows]
+
+    def find_users(self, query: str, limit: int = 20) -> list[dict]:
+        # Фильтруем в Python: LOWER() в SQLite не понимает русские буквы.
+        q = query.strip().lstrip("@").casefold()
+        rows = self.conn.execute(
+            """SELECT u.tg_user_id, u.username, u.name, u.blocked, a.full_name, a.group_name,
+                      a.username IS NOT NULL, a.username
+               FROM bot_users u LEFT JOIN journal_accounts a ON a.tg_user_id = u.tg_user_id
+               ORDER BY u.last_seen DESC"""
+        ).fetchall()
+        keys = ("id", "username", "name", "blocked", "full_name", "group_name", "linked")
+        found = []
+        for r in rows:
+            haystack = [str(r[0]), *(str(x).casefold() for x in (r[1], r[2], r[4], r[5], r[7]) if x)]
+            if q == str(r[0]) or any(q in h for h in haystack[1:]):
+                found.append(dict(zip(keys, r[:7])))
+                if len(found) >= limit:
+                    break
+        return found
+
+    def user_card(self, tg_user_id: int) -> dict | None:
+        row = self.conn.execute(
+            """SELECT u.tg_user_id, u.username, u.name, u.first_seen, u.last_seen, u.blocked,
+                      a.username, a.full_name, a.group_name, a.created_at
+               FROM bot_users u LEFT JOIN journal_accounts a ON a.tg_user_id = u.tg_user_id
+               WHERE u.tg_user_id = ?""",
+            (tg_user_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        keys = ("id", "username", "name", "first_seen", "last_seen", "blocked",
+                "journal_login", "full_name", "group_name", "journal_since")
+        return dict(zip(keys, row))
