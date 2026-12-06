@@ -118,6 +118,10 @@ class JournalClient:
         self._token: str | None = None
         self._login_lock = asyncio.Lock()
         self._user_info: dict | None = None
+        # Принимает ли журнал group_id в списках ДЗ (выясняется на первом запросе).
+        self._use_group = True
+        # Какие поля журнал отдаёт в задании — для /check и логов.
+        self.debug_fields: list[str] | None = None
 
     def _headers(self, auth: bool = True) -> dict[str, str]:
         headers = {
@@ -205,36 +209,46 @@ class JournalClient:
 
     # --- Домашние задания --------------------------------------------------------
 
+    async def _with_group(self, path: str, params: dict) -> Any:
+        """Запрос со списком группы; если журнал его не принимает — повтор без group_id."""
+        group = await self.group_id() if self._use_group else None
+        if group is None:
+            return await self._request("GET", path, params=params)
+        try:
+            return await self._request("GET", path, params={**params, "group_id": group})
+        except AuthError:
+            raise
+        except JournalError as e:
+            log.warning("%s с group_id не сработал (%s), пробую без него", path, e)
+            body = await self._request("GET", path, params=params)
+            self._use_group = False
+            return body
+
     async def homework_counts(self, type_: int = HOMEWORK) -> dict[int, int]:
         """Счётчики по статусам: {CURRENT: 3, OVERDUE: 1, ...}."""
-        body = await self._request(
-            "GET", "count/homework", params={"type": type_, "group_id": await self.group_id()}
-        )
+        body = await self._with_group("count/homework", {"type": type_})
         counts: dict[int, int] = {}
-        for row in body if isinstance(body, list) else []:
-            if isinstance(row, dict) and "counter_type" in row:
-                counts[int(row["counter_type"])] = int(row.get("counter") or 0)
+        for row in _as_list(body):
+            if isinstance(row, dict) and row.get("counter_type") is not None:
+                try:
+                    counts[int(row["counter_type"])] = int(row.get("counter") or 0)
+                except (TypeError, ValueError):
+                    pass
         return counts
 
     async def homework(self, status: int, type_: int = HOMEWORK, page: int = 1) -> HomeworkPage:
-        body = await self._request(
-            "GET",
-            "homework/operations/list",
-            params={
-                "page": page,
-                "status": status,
-                "type": type_,
-                "group_id": await self.group_id(),
-            },
+        body = await self._with_group(
+            "homework/operations/list", {"page": page, "status": status, "type": type_}
         )
         total = None
         if isinstance(body, dict):
-            items = body.get("data") or []
             meta = body.get("_meta") or {}
             total = meta.get("totalPages") or meta.get("pageCount")
-        else:
-            items = body or []
-        return HomeworkPage([i for i in items if isinstance(i, dict)], page, total)
+        items = [i for i in _as_list(body) if isinstance(i, dict) and i.get("id") is not None]
+        if self.debug_fields is None and items:
+            self.debug_fields = sorted(items[0])
+            log.info("Домашка: поля задания: %s", self.debug_fields)
+        return HomeworkPage(items, page, int(total) if str(total or "").isdigit() else None)
 
     async def submit(
         self,

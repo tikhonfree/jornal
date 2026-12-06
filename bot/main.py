@@ -34,6 +34,7 @@ JOURNAL_HELP = (
     "/schedule — расписание на сегодня, /schedule завтра — на завтра\n"
     "/marks — последние оценки и средний балл\n"
     "/settings — какие уведомления присылать\n"
+    "/check — проверить связь с журналом (если что-то не работает)\n"
     "/logout — выйти и удалить пароль из бота\n\n"
     "В карточке задания можно скачать файл, сдать работу (файл, фото или текст) "
     "и удалить ответ, пока его не проверили."
@@ -161,7 +162,7 @@ def help_text(cfg: Config, user_id: int) -> str:
         parts.append(ADMIN_HELP)
     if cfg.is_admin(user_id) and cfg.anthropic_api_key:
         parts.append(NEWS_HELP.format(times=", ".join(cfg.post_times), tz=cfg.timezone))
-    parts.append("/cancel — отменить текущее действие")
+    parts.append(f"/cancel — отменить текущее действие\n\nВерсия бота: {journal_bot.BOT_VERSION}")
     return "\n\n".join(parts)
 
 

@@ -10,6 +10,7 @@ import hashlib
 import html
 import logging
 import re
+import time
 import zlib
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -53,6 +54,9 @@ from .journal import (
 log = logging.getLogger(__name__)
 
 router = Router(name="journal")
+
+# Меняется с каждым обновлением: по ней видно, что на сервере свежая версия (/check, /help).
+BOT_VERSION = "2026-12-07.1"
 
 STATUS_TITLES = {
     CURRENT: "📝 Текущие",
@@ -418,8 +422,17 @@ def back_to_menu() -> InlineKeyboardMarkup:
 # --- Общие помощники ---------------------------------------------------------------------
 
 
+def fit(text: str, limit: int = 4000) -> str:
+    """Telegram принимает до 4096 символов. Режем по целой строке, чтобы не порвать HTML-тег."""
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, limit - 20)
+    return text[: cut if cut > 0 else limit - 20] + "\n…"
+
+
 async def show(target: Message | CallbackQuery, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
     """В ответ на кнопку редактирует сообщение, в ответ на команду присылает новое."""
+    text = fit(text)
     if isinstance(target, CallbackQuery):
         # Сообщения старше 48 часов Telegram отдаёт без текста — их не отредактировать.
         if isinstance(target.message, Message):
@@ -484,6 +497,7 @@ BTN_SITE = "🌐 Сайт журнала"
 BTN_LOGIN = "🔐 Войти в журнал"
 BTN_HELP = "❓ Помощь"
 BTN_USERS = "👥 Пользователи"
+BTN_CHECK = "🩺 Проверка"
 
 
 def main_keyboard(cfg: Config, user_id: int, logged_in: bool) -> ReplyKeyboardMarkup:
@@ -500,16 +514,20 @@ def main_keyboard(cfg: Config, user_id: int, logged_in: bool) -> ReplyKeyboardMa
     else:
         kb.button(text=BTN_LOGIN)
         sizes.append(1)
-    last = []
+    row = 0
     if cfg.journal_webapp_url:
         kb.add(KeyboardButton(text=BTN_SITE, web_app=WebAppInfo(url=cfg.journal_webapp_url)))
-        last.append(1)
+        row += 1
+    if logged_in:
+        kb.button(text=BTN_CHECK)
+        row += 1
+    if row:
+        sizes.append(row)
+    kb.button(text=BTN_HELP)
     if cfg.is_admin(user_id):
         kb.button(text=BTN_USERS)
-        last.append(1)
-    kb.button(text=BTN_HELP)
-    last.append(1)
-    kb.adjust(*sizes, len(last))
+    sizes.append(2 if cfg.is_admin(user_id) else 1)
+    kb.adjust(*sizes)
     return kb.as_markup(resize_keyboard=True, is_persistent=True, input_field_placeholder="Выберите кнопку внизу")
 
 
@@ -563,6 +581,86 @@ async def kb_settings(message: Message, state: FSMContext, cfg: Config, store: S
     await state.clear()
     if await require_client(message, hub):
         await show(message, settings_text(cfg), user_settings_keyboard(store, message.from_user.id))
+
+
+async def run_check(client: JournalClient, cfg: Config) -> str:
+    """Проверяет по шагам, что отвечает журнал. Показывает только «работает / ошибка» и
+    названия полей — без оценок, имён и паролей, чтобы скриншот можно было переслать."""
+    lines = [f"🩺 <b>Проверка связи с журналом</b>\nВерсия бота: {BOT_VERSION}\n"]
+
+    async def step(title: str, action) -> None:
+        started = time.monotonic()
+        try:
+            detail = await action()
+            ms = int((time.monotonic() - started) * 1000)
+            lines.append(f"✅ {title} ({ms} мс)" + (f"\n    {detail}" if detail else ""))
+        except Exception as e:  # noqa: BLE001 — здесь важно показать любую ошибку
+            log.warning("Проверка «%s» не прошла", title, exc_info=e)
+            lines.append(f"❌ <b>{title}</b>\n    {type(e).__name__}: {html.escape(str(e)[:250])}")
+
+    async def login():
+        await client.login()
+        return ""
+
+    async def profile():
+        info = await client.user_info(refresh=True)
+        group = "группа найдена" if info.get("current_group_id") else "id группы нет"
+        return f"{group}; полей: {len(info)}"
+
+    async def counts():
+        found = await client.homework_counts(HOMEWORK)
+        return ", ".join(f"{STATUS_TITLES.get(k, k)}: {v}" for k, v in sorted(found.items())) or "пусто"
+
+    def homework_step(status: int, type_: int):
+        async def action():
+            page = await client.homework(status, type_)
+            return f"заданий на 1-й странице: {len(page.items)}"
+        return action
+
+    async def schedule():
+        day = datetime.now(ZoneInfo(cfg.timezone)).date()
+        found, fields = [], []
+        for offset in range(7):
+            current = day + timedelta(days=offset)
+            lessons = await client.schedule(current)
+            if lessons:
+                found.append(f"{current:%d.%m}: {len(lessons)}")
+                fields = fields or sorted(lessons[0])
+        if not found:
+            return "на 7 дней вперёд уроков нет"
+        return "уроков по дням: " + ", ".join(found) + "\n    поля урока: " + ", ".join(fields)
+
+    async def visits():
+        found = await client.visits()
+        with_marks = sum(1 for v in found if visit_marks(v))
+        return f"записей: {len(found)}, с оценками: {with_marks}"
+
+    await step("Вход в журнал", login)
+    await step("Профиль", profile)
+    await step("Счётчики ДЗ", counts)
+    for status in (CURRENT, OVERDUE, ON_REVIEW, CHECKED):
+        await step(f"ДЗ — {STATUS_TITLES[status]}", homework_step(status, HOMEWORK))
+    await step("Лабораторные — текущие", homework_step(CURRENT, LAB))
+    if client.debug_fields:
+        lines.append("    поля задания: " + ", ".join(client.debug_fields))
+    await step("Расписание (неделя)", schedule)
+    await step("Оценки и посещения", visits)
+    lines.append("\nЕсли есть ❌ — перешлите это сообщение разработчику.")
+    return "\n".join(lines)
+
+
+@router.message(Command("check"))
+@router.message(F.text == BTN_CHECK)
+async def kb_check(message: Message, state: FSMContext, cfg: Config, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        wait = await message.answer("🩺 Проверяю журнал, это займёт 10–30 секунд…")
+        text = await run_check(client, cfg)
+        try:
+            await wait.delete()
+        except TelegramAPIError:
+            pass
+        await message.answer(fit(text))
 
 
 @router.message(F.text == BTN_LOGIN)
@@ -647,8 +745,21 @@ async def logout_button(callback: CallbackQuery, state: FSMContext, cfg: Config,
 async def send_menu(
     target: Message | CallbackQuery, client: JournalClient, type_: int, cfg: Config, hub: JournalHub
 ) -> None:
-    info = await client.user_info()
-    counts = await client.homework_counts(type_)
+    # Меню показываем, даже если журнал не отдал профиль или счётчики.
+    try:
+        info = await client.user_info()
+    except (JournalError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        if isinstance(e, AuthError):
+            raise
+        log.warning("Профиль не загрузился: %s", e)
+        info = {}
+    try:
+        counts = await client.homework_counts(type_)
+    except (JournalError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        if isinstance(e, AuthError):
+            raise
+        log.warning("Счётчики ДЗ не загрузились: %s", e)
+        counts = {}
     hub.store.set_journal_profile(target.from_user.id, info.get("full_name"), info.get("group_name"))
     who = " · ".join(clean(x) for x in (info.get("full_name"), info.get("group_name")) if x)
     text = f"📚 <b>Электронный журнал</b>\n{who}\n\nРаздел: <b>{TYPE_TITLES[type_]}</b>"
@@ -697,8 +808,6 @@ async def send_list(
     else:
         body = "Здесь пусто 🎉"
     text = f"<b>{title}</b>\n\n{body}"
-    if len(text) > 4000:
-        text = text[:3990] + "…"
 
     kb = InlineKeyboardBuilder()
     for n, item in enumerate(result.items, (page - 1) * 6 + 1):
@@ -1074,8 +1183,6 @@ async def build_tomorrow(
     if overdue:
         lines.append(f"⚠️ Просрочено: {overdue}")
     text = "\n".join(lines)
-    if len(text) > 4000:
-        text = text[:3990] + "…"
 
     kb = InlineKeyboardBuilder()
     shown = (due + for_lessons)[:8]
@@ -1128,8 +1235,6 @@ async def send_marks(target: Message | CallbackQuery, client: JournalClient) -> 
         text += "\n\n📊 <b>Средний балл</b>\n" + "\n".join(
             f"{clean(name, 60)}: <b>{sum(v) / len(v):.2f}</b>" for name, v in averages
         )
-    if len(text) > 4000:
-        text = text[:3990] + "…"
     await show(target, text, back_to_menu())
 
 
@@ -1235,7 +1340,7 @@ def _open_button(hw_id: int) -> InlineKeyboardMarkup:
 
 async def _notify(bot: Bot, user_id: int, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
     try:
-        await bot.send_message(user_id, text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+        await bot.send_message(user_id, fit(text), reply_markup=kb, link_preview_options=NO_PREVIEW)
     except TelegramAPIError as e:
         log.warning("Не удалось отправить уведомление %s: %s", user_id, e)
 
@@ -1388,6 +1493,7 @@ async def set_commands(bot: Bot, cfg: Config) -> None:
         BotCommand(command="schedule", description="Расписание (можно «/schedule завтра»)"),
         BotCommand(command="marks", description="Оценки"),
         BotCommand(command="settings", description="Настройки уведомлений"),
+        BotCommand(command="check", description="Проверить связь с журналом"),
         BotCommand(command="login", description="Войти в журнал"),
         BotCommand(command="logout", description="Выйти из журнала"),
     ]
