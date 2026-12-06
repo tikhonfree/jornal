@@ -154,7 +154,7 @@ class Store:
                 settings[name] = bool(enabled)
         return settings
 
-    def set_journal_setting(self, tg_user_id: int, name: str, enabled: bool) -> None:
+    def set_journal_setting(self, tg_user_id: int, name: str, enabled: bool | int) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO journal_settings (tg_user_id, name, enabled) VALUES (?, ?, ?)",
             (tg_user_id, name, int(enabled)),
@@ -250,3 +250,14 @@ class Store:
         keys = ("id", "username", "name", "first_seen", "last_seen", "blocked",
                 "journal_login", "full_name", "group_name", "journal_since")
         return dict(zip(keys, row))
+
+    def journal_value(self, tg_user_id: int, name: str, default: int) -> int:
+        """Числовая настройка пользователя (например, час вечерней сводки)."""
+        row = self.conn.execute(
+            "SELECT enabled FROM journal_settings WHERE tg_user_id = ? AND name = ?",
+            (tg_user_id, name),
+        ).fetchone()
+        return int(row[0]) if row else default
+
+    def set_journal_value(self, tg_user_id: int, name: str, value: int) -> None:
+        self.set_journal_setting(tg_user_id, name, value)

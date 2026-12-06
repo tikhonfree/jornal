@@ -29,6 +29,7 @@ JOURNAL_HELP = (
     "/login — войти (логин и пароль от journal.top-academy.ru)\n"
     "/journal — меню: домашки, лабораторные, расписание, оценки\n"
     "/hw — текущие домашние задания\n"
+    "/tomorrow — что на завтра: пары и какие домашки сделать\n"
     "/schedule — расписание на сегодня, /schedule завтра — на завтра\n"
     "/marks — последние оценки и средний балл\n"
     "/settings — какие уведомления присылать\n"
@@ -367,6 +368,7 @@ async def main() -> None:
         log.info("ANTHROPIC_API_KEY не задан — посты для канала выключены")
     if cfg.journal_enabled:
         tasks.append(asyncio.create_task(journal_bot.watcher(bot, cfg, store, hub)))
+        tasks.append(asyncio.create_task(journal_bot.digest_loop(bot, cfg, store, hub)))
         await journal_bot.set_commands(bot, cfg)
     try:
         await dp.start_polling(bot)
