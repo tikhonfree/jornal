@@ -264,7 +264,7 @@ class JournalClient:
         )
 
     async def visits(self) -> list[dict]:
-        """Посещения и оценки по парам."""
+        """Посещения и оценки по урокам."""
         body = await self._request("GET", "progress/operations/student-visits")
         if isinstance(body, dict):
             body = list(body.values())

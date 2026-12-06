@@ -67,7 +67,8 @@ NOTIFY_OPTIONS = {
     "marks": "⭐ Новые оценки",
     "checked": "✅ ДЗ проверено (оценка и комментарий)",
     "deadlines": "⏰ Напоминание о дедлайне за сутки",
-    "digest": "🌙 Вечерняя сводка: пары и ДЗ на завтра",
+    "morning": "☀️ Утренняя сводка: уроки и ДЗ на сегодня",
+    "digest": "🌙 Вечерняя сводка: уроки и ДЗ на завтра",
 }
 NOTIFY_DEFAULTS = {name: True for name in NOTIFY_OPTIONS}
 # Какие записи «уже видел» сбрасывать при включении настройки,
@@ -78,16 +79,38 @@ NOTIFY_KINDS = {
     "marks": ["marks"],
     "checked": ["checked0", "checked1"],
     "deadlines": [],
+    "morning": [],
     "digest": [],
 }
-# Во сколько присылать вечернюю сводку (кнопка в настройках переключает по кругу).
-DIGEST_HOURS = (16, 17, 18, 19, 20, 21, 22)
-DIGEST_DEFAULT_HOUR = 19
+
+
+class Summary:
+    """Сводка по расписанию: какой день показывать и когда присылать."""
+
+    def __init__(self, name: str, offset: int, hours: tuple[int, ...], default_hour: int, label: str):
+        self.name = name  # ключ настройки и отметки «уже отправлено сегодня»
+        self.offset = offset  # 0 — сегодня, 1 — завтра
+        self.hours = hours  # из чего выбирать время (кнопка переключает по кругу)
+        self.default_hour = default_hour
+        self.label = label
+
+    @property
+    def hour_key(self) -> str:
+        return f"{self.name}_hour"
+
+    def hour(self, store: Store, user_id: int) -> int:
+        return store.journal_value(user_id, self.hour_key, self.default_hour)
+
+
+SUMMARIES = {
+    "morning": Summary("morning", 0, (6, 7, 8, 9), 7, "утренней сводки"),
+    "digest": Summary("digest", 1, (16, 17, 18, 19, 20, 21, 22), 19, "вечерней сводки"),
+}
 
 MARK_FIELDS = (
     ("home_work_mark", "ДЗ"),
     ("lab_work_mark", "лабораторная"),
-    ("class_work_mark", "работа на паре"),
+    ("class_work_mark", "работа на уроке"),
     ("control_work_mark", "контрольная"),
     ("practical_work_mark", "практическая"),
     ("final_work_mark", "итоговая"),
@@ -369,12 +392,16 @@ def card_keyboard(item: dict, ctx: tuple[int, int, int], cfg: Config, user_id: i
     return kb.as_markup()
 
 
-def settings_keyboard(settings: dict[str, bool], digest_hour: int) -> InlineKeyboardMarkup:
+def settings_keyboard(settings: dict[str, bool], hours: dict[str, int]) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for name, title in NOTIFY_OPTIONS.items():
         kb.button(text=("🔔 " if settings[name] else "🔕 ") + title, callback_data=f"j:tg:{name}")
-    if settings["digest"]:
-        kb.button(text=f"🕗 Время сводки: {digest_hour}:00 (нажмите, чтобы сменить)", callback_data="j:dh")
+        summary = SUMMARIES.get(name)
+        if summary and settings[name]:
+            kb.button(
+                text=f"    🕗 Время {summary.label}: {hours[name]}:00 — сменить",
+                callback_data=f"j:dh:{name}",
+            )
     kb.button(text="⬅️ Меню", callback_data=f"j:m:{HOMEWORK}")
     kb.adjust(1)
     return kb.as_markup()
@@ -822,7 +849,7 @@ async def send_schedule(target: Message | CallbackQuery, client: JournalClient, 
         if extra:
             row += "\n    " + " · ".join(extra)
         rows.append(row)
-    text = title + "\n\n" + ("\n".join(rows) if rows else "Пар нет 🎉")
+    text = title + "\n\n" + ("\n".join(rows) if rows else "Уроков нет 🎉")
     kb = InlineKeyboardBuilder()
     kb.button(text="◀️", callback_data=f"j:s:{offset - 1}")
     kb.button(text="Сегодня", callback_data="j:s:0")
@@ -867,9 +894,9 @@ def same_subject(a: str, b: str) -> bool:
 
 
 async def build_tomorrow(
-    client: JournalClient, cfg: Config, hub: JournalHub, user_id: int, offset: int = 1
+    client: JournalClient, cfg: Config, hub: JournalHub, user_id: int, offset: int = 1, greeting: bool = False
 ) -> tuple[str, InlineKeyboardMarkup, bool]:
-    """Пары на завтра + что сдать к завтра + ДЗ по завтрашним предметам.
+    """Уроки на день + что сдать к этому дню + ДЗ по предметам этого дня.
 
     Возвращает текст, кнопки и флаг «есть о чём сообщить» (для вечерней сводки).
     """
@@ -896,10 +923,13 @@ async def build_tomorrow(
     for_lessons.sort(key=lambda i: str(i.get("completion_time") or "9999"))
 
     when = {0: "Сегодня", 1: "Завтра"}.get(offset, "")
-    lines = [f"🌙 <b>{when}, {WEEKDAYS[day.weekday()]} {day:%d.%m}</b>".replace("<b>, ", "<b>")]
+    icon = "☀️" if offset == 0 else "🌙"
+    lines = [f"{icon} <b>{when}, {WEEKDAYS[day.weekday()]} {day:%d.%m}</b>".replace("<b>, ", "<b>")]
+    if greeting:
+        lines.insert(0, "Доброе утро! 👋" if offset == 0 else "Добрый вечер! 👋")
     if lessons:
         first = str(lessons[0].get("started_at") or "")[:5]
-        lines.append(f"\n📅 <b>Пары</b> (первая в {first}):" if first else "\n📅 <b>Пары</b>:")
+        lines.append(f"\n📅 <b>Уроки</b> (первый в {first}):" if first else "\n📅 <b>Уроки</b>:")
         for lesson in lessons:
             room = f" · {clean(lesson.get('room_name'), 30)}" if lesson.get("room_name") else ""
             lines.append(
@@ -907,17 +937,17 @@ async def build_tomorrow(
                 f"{clean(lesson.get('subject_name'), 80)}{room}"
             )
     else:
-        lines.append("\n📅 Пар нет 🎉")
+        lines.append("\n📅 Уроков нет 🎉")
 
     def hw_line(item: dict) -> str:
         deadline = f" (до {fmt_date(item['completion_time'])[:5]})" if item.get("completion_time") else ""
         return f"• <b>{clean(subject(item), 60)}</b> — {clean(item.get('theme'), 150)}{deadline}"
 
     if due:
-        lines.append("\n⏰ <b>Сдать до этого дня:</b>")
+        lines.append("\n⏰ <b>Сдать сегодня:</b>" if offset == 0 else "\n⏰ <b>Сдать к этому дню:</b>")
         lines += [hw_line(i) for i in due]
     if for_lessons:
-        lines.append("\n📚 <b>Задания по предметам этого дня:</b>")
+        lines.append("\n📚 <b>Задания по урокам этого дня:</b>")
         lines += [hw_line(i) for i in for_lessons]
     if not due and not for_lessons:
         lines.append("\n✅ Срочных домашек нет")
@@ -1014,7 +1044,7 @@ def settings_text(cfg: Config) -> str:
 def user_settings_keyboard(store: Store, user_id: int) -> InlineKeyboardMarkup:
     return settings_keyboard(
         store.journal_settings(user_id, NOTIFY_DEFAULTS),
-        store.journal_value(user_id, "digest_hour", DIGEST_DEFAULT_HOUR),
+        {name: summary.hour(store, user_id) for name, summary in SUMMARIES.items()},
     )
 
 
@@ -1031,14 +1061,18 @@ async def settings_button(callback: CallbackQuery, cfg: Config, store: Store) ->
     await show(callback, settings_text(cfg), user_settings_keyboard(store, callback.from_user.id))
 
 
-@router.callback_query(F.data == "j:dh")
-async def digest_hour_button(callback: CallbackQuery, cfg: Config, store: Store) -> None:
+@router.callback_query(F.data.startswith("j:dh:"))
+async def summary_hour_button(callback: CallbackQuery, cfg: Config, store: Store) -> None:
+    summary = SUMMARIES.get(callback.data.split(":")[2])
+    if summary is None:
+        await callback.answer()
+        return
     user_id = callback.from_user.id
-    current = store.journal_value(user_id, "digest_hour", DIGEST_DEFAULT_HOUR)
-    hours = list(DIGEST_HOURS)
-    new = hours[(hours.index(current) + 1) % len(hours)] if current in hours else DIGEST_DEFAULT_HOUR
-    store.set_journal_value(user_id, "digest_hour", new)
-    await callback.answer(f"Сводка будет приходить в {new}:00")
+    current = summary.hour(store, user_id)
+    hours = list(summary.hours)
+    new = hours[(hours.index(current) + 1) % len(hours)] if current in hours else summary.default_hour
+    store.set_journal_value(user_id, summary.hour_key, new)
+    await callback.answer(f"Время {summary.label}: {new}:00")
     await show(callback, settings_text(cfg), user_settings_keyboard(store, user_id))
 
 
@@ -1195,32 +1229,36 @@ async def digest_loop(bot: Bot, cfg: Config, store: Store, hub: JournalHub) -> N
         try:
             await send_digests(bot, cfg, store, hub, datetime.now(tz))
         except Exception:
-            log.exception("Сбой вечерней сводки")
+            log.exception("Сбой утренней/вечерней сводки")
 
 
 async def send_digests(bot: Bot, cfg: Config, store: Store, hub: JournalHub, now: datetime) -> None:
+    """Утренняя (уроки на сегодня) и вечерняя (на завтра) сводки — в выбранный час, раз в день."""
     today = int(now.strftime("%Y%m%d"))
     for user_id in store.journal_user_ids():
         if not cfg.can_use_journal(user_id) or (store.is_blocked(user_id) and not cfg.is_admin(user_id)):
             continue
-        if not store.journal_settings(user_id, NOTIFY_DEFAULTS)["digest"]:
-            continue
-        if now.hour != store.journal_value(user_id, "digest_hour", DIGEST_DEFAULT_HOUR):
-            continue
-        if today in store.journal_seen(user_id, "digest"):
-            continue
-        # Отмечаем заранее: если журнал лежит, не будем долбить его каждую минуту.
-        store.add_journal_seen(user_id, "digest", [today])
-        client = hub.client(user_id)
-        if client is None:
-            continue
-        try:
-            text, kb, worth = await build_tomorrow(client, cfg, hub, user_id)
-        except Exception:
-            log.exception("Не удалось собрать сводку для %s", user_id)
-            continue
-        if worth:
-            await _notify(bot, user_id, text, kb)
+        settings = store.journal_settings(user_id, NOTIFY_DEFAULTS)
+        for summary in SUMMARIES.values():
+            if not settings[summary.name] or now.hour != summary.hour(store, user_id):
+                continue
+            if today in store.journal_seen(user_id, summary.name):
+                continue
+            # Отмечаем заранее: если журнал лежит, не будем долбить его каждую минуту.
+            store.add_journal_seen(user_id, summary.name, [today])
+            client = hub.client(user_id)
+            if client is None:
+                continue
+            try:
+                text, kb, worth = await build_tomorrow(
+                    client, cfg, hub, user_id, offset=summary.offset, greeting=True
+                )
+            except Exception:
+                log.exception("Не удалось собрать сводку для %s", user_id)
+                continue
+            # Нет ни уроков, ни срочных домашек (выходной) — не беспокоим.
+            if worth:
+                await _notify(bot, user_id, text, kb)
 
 
 async def set_commands(bot: Bot, cfg: Config) -> None:
@@ -1229,7 +1267,7 @@ async def set_commands(bot: Bot, cfg: Config) -> None:
     commands = [
         BotCommand(command="journal", description="Электронный журнал"),
         BotCommand(command="hw", description="Текущие домашние задания"),
-        BotCommand(command="tomorrow", description="Что на завтра: пары и домашки"),
+        BotCommand(command="tomorrow", description="Что на завтра: уроки и домашки"),
         BotCommand(command="schedule", description="Расписание (можно «/schedule завтра»)"),
         BotCommand(command="marks", description="Оценки"),
         BotCommand(command="settings", description="Настройки уведомлений"),
