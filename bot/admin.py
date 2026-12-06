@@ -155,11 +155,11 @@ def card(u: dict, cfg: Config) -> tuple[str, InlineKeyboardMarkup]:
     kb = InlineKeyboardBuilder()
     if not cfg.is_admin(u["id"]):
         if u.get("blocked"):
-            kb.button(text="✅ Разблокировать", callback_data=f"a:ub:{u['id']}")
+            kb.button(text="✅ Разблокировать", callback_data=f"a:ub:{u['id']}", style="success")
         else:
-            kb.button(text="⛔ Заблокировать", callback_data=f"a:b:{u['id']}")
+            kb.button(text="⛔ Заблокировать", callback_data=f"a:b:{u['id']}", style="danger")
     if u.get("journal_login"):
-        kb.button(text="🔓 Отвязать журнал", callback_data=f"a:ul:{u['id']}")
+        kb.button(text="🔓 Отвязать журнал", callback_data=f"a:ul:{u['id']}", style="danger")
     kb.button(text="⬅️ К списку", callback_data="a:p:0")
     kb.adjust(1)
     return "\n".join(lines), kb.as_markup()

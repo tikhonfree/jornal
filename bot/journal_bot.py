@@ -33,7 +33,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
     WebAppInfo,
 )
-from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 from cryptography.fernet import Fernet, InvalidToken
 
 from .config import Config
@@ -56,7 +56,7 @@ log = logging.getLogger(__name__)
 router = Router(name="journal")
 
 # Меняется с каждым обновлением: по ней видно, что на сервере свежая версия (/check, /help).
-BOT_VERSION = "2026-12-07.1"
+BOT_VERSION = "2026-12-07.2"
 
 STATUS_TITLES = {
     CURRENT: "📝 Текущие",
@@ -134,8 +134,9 @@ class JournalLogin(StatesGroup):
 
 
 class Submitting(StatesGroup):
-    answer = State()
-    time = State()
+    answer = State()  # выбрано задание, ждём файл/текст
+    choose = State()  # файл прислали сразу, ждём выбор задания
+    time = State()  # всё есть, ждём «сколько времени заняло»
 
 
 # --- Хранилище сессий -----------------------------------------------------------------
@@ -354,21 +355,23 @@ def menu_keyboard(type_: int, counts: dict[int, int], cfg: Config, private: bool
         n = counts.get(status)
         return STATUS_TITLES[status] + (f" ({n})" if n is not None else "")
 
+    colors = {CURRENT: "primary", OVERDUE: "danger", ON_REVIEW: None, CHECKED: "success"}
     kb = InlineKeyboardBuilder()
     for status in (CURRENT, OVERDUE, ON_REVIEW, CHECKED):
-        kb.button(text=label(status), callback_data=f"j:l:{type_}:{status}:1")
+        kb.button(text=label(status), callback_data=f"j:l:{type_}:{status}:1", style=colors[status])
     if type_ == HOMEWORK:
         kb.button(text="🧪 Лабораторные", callback_data=f"j:m:{LAB}")
     else:
         kb.button(text="📚 Домашние задания", callback_data=f"j:m:{HOMEWORK}")
-    kb.button(text="🌙 Что на завтра", callback_data="j:tm")
+    kb.button(text="🌙 Что на завтра", callback_data="j:tm", style="primary")
+    kb.button(text="📤 Сдать домашку", callback_data="j:sub", style="success")
     kb.button(text="📅 Расписание", callback_data="j:s:0")
     kb.button(text="⭐ Оценки", callback_data="j:mk")
     kb.button(text="⚙️ Уведомления", callback_data="j:set")
     kb.button(text="🔄 Обновить", callback_data=f"j:m:{type_}")
     site_button(kb, cfg, private)
-    kb.button(text="🚪 Выйти из журнала", callback_data="j:out")
-    kb.adjust(2, 2, 1, 1, 2, 2, *([1] if cfg.journal_webapp_url else []), 1)
+    kb.button(text="🚪 Выйти из журнала", callback_data="j:out", style="danger")
+    kb.adjust(2, 2, 1, 1, 1, 2, 2, *([1] if cfg.journal_webapp_url else []), 1)
     return kb.as_markup()
 
 
@@ -378,16 +381,16 @@ def card_keyboard(item: dict, ctx: tuple[int, int, int], cfg: Config, user_id: i
     kb = InlineKeyboardBuilder()
     sizes = []
     if item.get("file_path"):
-        kb.button(text="📥 Скачать задание", callback_data=f"j:dt:{hw_id}")
+        kb.button(text="📥 Скачать задание", callback_data=f"j:dt:{hw_id}", style="primary")
         sizes.append(1)
     if stud(item).get("file_path"):
         kb.button(text="📎 Мой ответ", callback_data=f"j:ds:{hw_id}")
         sizes.append(1)
     if status in (CURRENT, OVERDUE):
-        kb.button(text="📤 Сдать работу", callback_data=f"j:sb:{hw_id}")
+        kb.button(text="📤 Сдать работу", callback_data=f"j:sb:{hw_id}", style="success")
         sizes.append(1)
     if status == ON_REVIEW and stud(item).get("id"):
-        kb.button(text="🗑 Удалить ответ", callback_data=f"j:rm:{hw_id}")
+        kb.button(text="🗑 Удалить ответ", callback_data=f"j:rm:{hw_id}", style="danger")
         sizes.append(1)
     if cfg.channel_id and cfg.is_admin(user_id):
         kb.button(text="📢 Опубликовать в канал", callback_data=f"j:ch:{hw_id}")
@@ -401,7 +404,11 @@ def card_keyboard(item: dict, ctx: tuple[int, int, int], cfg: Config, user_id: i
 def settings_keyboard(settings: dict[str, bool], hours: dict[str, int]) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for name, title in NOTIFY_OPTIONS.items():
-        kb.button(text=("🔔 " if settings[name] else "🔕 ") + title, callback_data=f"j:tg:{name}")
+        kb.button(
+            text=("🔔 " if settings[name] else "🔕 ") + title,
+            callback_data=f"j:tg:{name}",
+            style="success" if settings[name] else None,
+        )
         summary = SUMMARIES.get(name)
         if summary and settings[name]:
             kb.button(
@@ -487,8 +494,9 @@ async def journal_failed(event: ErrorEvent) -> None:
 
 # --- Клавиатура внизу экрана: одна кнопка — одно действие -----------------------------------
 
+BTN_TOMORROW = "🌙 Что на завтра"
 BTN_HW = "📝 Домашки"
-BTN_TOMORROW = "🌙 На завтра"
+BTN_SUBMIT = "📤 Сдать домашку"
 BTN_SCHEDULE = "📅 Расписание"
 BTN_MARKS = "⭐ Оценки"
 BTN_MENU = "📚 Меню журнала"
@@ -498,37 +506,37 @@ BTN_LOGIN = "🔐 Войти в журнал"
 BTN_HELP = "❓ Помощь"
 BTN_USERS = "👥 Пользователи"
 BTN_CHECK = "🩺 Проверка"
+# Старые надписи: у кого-то клавиатура ещё от прошлой версии.
+OLD_TOMORROW = "🌙 На завтра"
 
 
 def main_keyboard(cfg: Config, user_id: int, logged_in: bool) -> ReplyKeyboardMarkup:
-    kb = ReplyKeyboardBuilder()
-    sizes = []
+    """Большие кнопки под полем ввода. Главное — на всю ширину и цветом."""
+    rows: list[list[KeyboardButton]] = []
     if logged_in:
-        kb.button(text=BTN_HW)
-        kb.button(text=BTN_TOMORROW)
-        kb.button(text=BTN_SCHEDULE)
-        kb.button(text=BTN_MARKS)
-        kb.button(text=BTN_MENU)
-        kb.button(text=BTN_SETTINGS)
-        sizes += [2, 2, 2]
+        rows.append([KeyboardButton(text=BTN_TOMORROW, style="primary")])
+        rows.append([KeyboardButton(text=BTN_HW), KeyboardButton(text=BTN_SUBMIT, style="success")])
+        rows.append([KeyboardButton(text=BTN_SCHEDULE), KeyboardButton(text=BTN_MARKS)])
+        rows.append([KeyboardButton(text=BTN_MENU), KeyboardButton(text=BTN_SETTINGS)])
     else:
-        kb.button(text=BTN_LOGIN)
-        sizes.append(1)
-    row = 0
+        rows.append([KeyboardButton(text=BTN_LOGIN, style="success")])
+    extra = []
     if cfg.journal_webapp_url:
-        kb.add(KeyboardButton(text=BTN_SITE, web_app=WebAppInfo(url=cfg.journal_webapp_url)))
-        row += 1
+        extra.append(KeyboardButton(text=BTN_SITE, web_app=WebAppInfo(url=cfg.journal_webapp_url)))
     if logged_in:
-        kb.button(text=BTN_CHECK)
-        row += 1
-    if row:
-        sizes.append(row)
-    kb.button(text=BTN_HELP)
+        extra.append(KeyboardButton(text=BTN_CHECK))
+    if extra:
+        rows.append(extra)
+    last = [KeyboardButton(text=BTN_HELP)]
     if cfg.is_admin(user_id):
-        kb.button(text=BTN_USERS)
-    sizes.append(2 if cfg.is_admin(user_id) else 1)
-    kb.adjust(*sizes)
-    return kb.as_markup(resize_keyboard=True, is_persistent=True, input_field_placeholder="Выберите кнопку внизу")
+        last.append(KeyboardButton(text=BTN_USERS))
+    rows.append(last)
+    return ReplyKeyboardMarkup(
+        keyboard=rows,
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Нажмите кнопку или пришлите файл с домашкой",
+    )
 
 
 def keyboard_for(message: Message, cfg: Config, hub: JournalHub) -> ReplyKeyboardMarkup | None:
@@ -547,7 +555,7 @@ async def kb_hw(message: Message, state: FSMContext, hub: JournalHub) -> None:
         await send_list(message, hub, client, HOMEWORK, CURRENT, 1)
 
 
-@router.message(F.text == BTN_TOMORROW)
+@router.message(F.text.in_({BTN_TOMORROW, OLD_TOMORROW}))
 async def kb_tomorrow(message: Message, state: FSMContext, cfg: Config, hub: JournalHub) -> None:
     await state.clear()
     if client := await require_client(message, hub):
@@ -661,6 +669,14 @@ async def kb_check(message: Message, state: FSMContext, cfg: Config, hub: Journa
         except TelegramAPIError:
             pass
         await message.answer(fit(text))
+
+
+@router.message(Command("submit"))
+@router.message(F.text == BTN_SUBMIT)
+async def kb_submit(message: Message, state: FSMContext, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        await send_submit_choice(message, hub, client, from_file=False)
 
 
 @router.message(F.text == BTN_LOGIN)
@@ -880,6 +896,91 @@ async def download_button(callback: CallbackQuery, bot: Bot, hub: JournalHub) ->
 # --- Сдача работы ---------------------------------------------------------------------------------
 
 
+async def send_submit_choice(
+    target: Message | CallbackQuery, hub: JournalHub, client: JournalClient, from_file: bool
+) -> None:
+    """Список заданий, которые можно сдать (текущие и просроченные, ДЗ и лабораторные)."""
+    user_id = target.from_user.id
+    choices: list[tuple[dict, int]] = []
+    for type_ in (HOMEWORK, LAB):
+        for status in (CURRENT, OVERDUE):
+            items = await all_homework(client, status, type_, max_pages=3)
+            hub.remember(user_id, items, (type_, status, 1))
+            choices += [(item, status) for item in items]
+    if not choices:
+        await show(target, "🎉 Сдавать нечего — текущих и просроченных заданий нет.", back_to_menu())
+        return
+    choices.sort(key=lambda c: (c[1] != OVERDUE, str(c[0].get("completion_time") or "9999")))
+    kb = InlineKeyboardBuilder()
+    action = "j:sf" if from_file else "j:sb"
+    for item, status in choices[:20]:
+        deadline = f" · до {fmt_date(item['completion_time'])[:5]}" if item.get("completion_time") else ""
+        kb.button(
+            text=f"{'⏰ ' if status == OVERDUE else ''}{subject(item)} — {item.get('theme') or ''}"[:50] + deadline,
+            callback_data=f"{action}:{item['id']}",
+            style="danger" if status == OVERDUE else None,
+        )
+    kb.button(text="❌ Отмена", callback_data="j:t:x" if from_file else f"j:m:{HOMEWORK}")
+    kb.adjust(1)
+    if from_file:
+        text = "📎 Файл получил. <b>На какое задание это ответ?</b>"
+    else:
+        text = (
+            "📤 <b>Что сдаём?</b> Выберите задание, потом пришлите файл, фото или текст.\n\n"
+            "💡 Можно ещё проще: просто пришлите файл в чат — бот спросит, к какому он заданию."
+        )
+    if any(status == OVERDUE for _, status in choices):
+        text += "\n⏰ — просроченные (красные), их тоже можно сдать."
+    await show(target, text, kb.as_markup())
+
+
+@router.callback_query(F.data == "j:sub")
+async def submit_menu_button(callback: CallbackQuery, state: FSMContext, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(callback, hub):
+        await callback.answer()
+        await send_submit_choice(callback, hub, client, from_file=False)
+
+
+def time_keyboard() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for minutes, label in TIME_CHOICES:
+        kb.button(text=label, callback_data=f"j:t:{minutes}", style="primary")
+    kb.button(text="❌ Отмена", callback_data="j:t:x", style="danger")
+    kb.adjust(3, 3, 1)
+    return kb.as_markup()
+
+
+async def ask_time(target: Message | CallbackQuery, item: dict | None, file_name: str | None, text: str) -> None:
+    summary = []
+    if item:
+        summary.append(f"📌 {clean(subject(item), 80)} — {clean(item.get('theme'), 150)}")
+    if file_name:
+        summary.append(f"📎 {html.escape(file_name)}")
+    if text:
+        summary.append(f"✍️ {html.escape(text[:300])}")
+    await show(
+        target,
+        "Отправлю в журнал:\n" + "\n".join(summary) + "\n\n⏱ <b>Сколько времени заняло задание?</b> "
+        "Нажмите — и работа уйдёт на проверку.",
+        time_keyboard(),
+    )
+
+
+def file_from(message: Message) -> tuple[str | None, str | None, str | None]:
+    """(file_id, имя файла, ошибка) из документа или фото."""
+    if message.document:
+        if (message.document.file_size or 0) > TG_DOWNLOAD_LIMIT:
+            return None, None, (
+                "Telegram даёт ботам скачивать файлы только до 20 МБ. "
+                "Сожмите файл или загрузите его на диск и пришлите ссылку текстом."
+            )
+        return message.document.file_id, message.document.file_name or "answer", None
+    if message.photo:
+        return message.photo[-1].file_id, f"photo_{message.message_id}.jpg", None
+    return None, None, None
+
+
 @router.callback_query(F.data.startswith("j:sb:"))
 async def submit_start(callback: CallbackQuery, state: FSMContext, hub: JournalHub) -> None:
     if (found := await cached_item(callback, hub)) is None:
@@ -898,47 +999,49 @@ async def submit_start(callback: CallbackQuery, state: FSMContext, hub: JournalH
 
 
 @router.message(StateFilter(Submitting.answer), F.document | F.photo | F.text, ~F.text.startswith("/"))
-async def submit_answer(message: Message, state: FSMContext) -> None:
-    file_id = file_name = None
-    if message.document:
-        if (message.document.file_size or 0) > TG_DOWNLOAD_LIMIT:
-            await message.answer(
-                "Telegram даёт ботам скачивать файлы только до 20 МБ. "
-                "Сожмите файл или загрузите его на диск и пришлите ссылку текстом."
-            )
-            return
-        file_id = message.document.file_id
-        file_name = message.document.file_name or "answer"
-    elif message.photo:
-        file_id = message.photo[-1].file_id
-        file_name = f"photo_{message.message_id}.jpg"
+async def submit_answer(message: Message, state: FSMContext, hub: JournalHub) -> None:
+    file_id, file_name, error = file_from(message)
+    if error:
+        await message.answer(error)
+        return
     text = (message.text or message.caption or "").strip()
     if not file_id and not text:
         await message.answer("Пришлите файл или текст ответа.")
         return
     await state.update_data(file_id=file_id, file_name=file_name, text=text)
     await state.set_state(Submitting.time)
-
-    summary = []
-    if file_name:
-        summary.append(f"📎 {html.escape(file_name)}")
-    if text:
-        summary.append(f"✍️ {html.escape(text[:300])}")
-    kb = InlineKeyboardBuilder()
-    for minutes, label in TIME_CHOICES:
-        kb.button(text=label, callback_data=f"j:t:{minutes}")
-    kb.button(text="❌ Отмена", callback_data="j:t:x")
-    kb.adjust(3, 3, 1)
-    await message.answer(
-        "Отправлю в журнал:\n" + "\n".join(summary) + "\n\n⏱ Сколько времени заняло задание? "
-        "Нажмите — и работа уйдёт на проверку.",
-        reply_markup=kb.as_markup(),
-    )
+    found = hub.lookup(message.from_user.id, int((await state.get_data())["hw_id"]))
+    await ask_time(message, found[0] if found else None, file_name, text)
 
 
-@router.message(StateFilter(Submitting.time), ~F.text.startswith("/"))
+@router.message(StateFilter(Submitting.time, Submitting.choose), ~F.text.startswith("/"))
 async def submit_waiting_time(message: Message) -> None:
-    await message.answer("Выберите время кнопкой выше или /cancel для отмены.")
+    await message.answer("Выберите вариант кнопкой выше или /cancel для отмены.")
+
+
+@router.callback_query(StateFilter(Submitting.choose), F.data.startswith("j:sf:"))
+async def submit_file_for(callback: CallbackQuery, state: FSMContext, hub: JournalHub) -> None:
+    """Файл прислали без выбора задания — теперь задание выбрано."""
+    if (found := await cached_item(callback, hub)) is None:
+        return
+    item, _ = found
+    await state.update_data(hw_id=item["id"])
+    await state.set_state(Submitting.time)
+    data = await state.get_data()
+    await callback.answer()
+    await ask_time(callback, item, data.get("file_name"), data.get("text") or "")
+
+
+@router.callback_query(F.data.startswith("j:sf:"))
+async def submit_file_stale(callback: CallbackQuery) -> None:
+    await callback.answer("Пришлите файл ещё раз.", show_alert=True)
+
+
+@router.callback_query(F.data == "j:t:x")
+async def submit_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer()
+    await show(callback, "Отменено.", back_to_menu())
 
 
 @router.callback_query(StateFilter(Submitting.time), F.data.startswith("j:t:"))
@@ -961,12 +1064,30 @@ async def submit_send(callback: CallbackQuery, state: FSMContext, bot: Bot, hub:
         buffer = await bot.download(data["file_id"])
         file = DownloadedFile(data["file_name"], buffer.read())
     await client.submit(data["hw_id"], data.get("text") or None, file, int(choice))
-    await callback.message.answer("✅ Работа отправлена на проверку!", reply_markup=back_to_menu())
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📤 Сдать ещё", callback_data="j:sub", style="success")
+    kb.button(text="⬅️ Меню", callback_data=f"j:m:{HOMEWORK}")
+    kb.adjust(2)
+    await callback.message.answer("✅ Работа отправлена на проверку!", reply_markup=kb.as_markup())
 
 
 @router.callback_query(F.data.startswith("j:t:"))
 async def submit_stale(callback: CallbackQuery) -> None:
     await callback.answer("Эта отправка уже неактуальна.", show_alert=True)
+
+
+@router.message(StateFilter(None), F.document | F.photo, F.chat.type == ChatType.PRIVATE)
+async def submit_loose_file(message: Message, state: FSMContext, hub: JournalHub) -> None:
+    """Прислали файл просто так — значит, это сделанная домашка. Спросим, к какому заданию."""
+    if (client := await require_client(message, hub)) is None:
+        return
+    file_id, file_name, error = file_from(message)
+    if error:
+        await message.answer(error)
+        return
+    await state.set_state(Submitting.choose)
+    await state.update_data(file_id=file_id, file_name=file_name, text=(message.caption or "").strip())
+    await send_submit_choice(message, hub, client, from_file=True)
 
 
 @router.callback_query(F.data.startswith("j:rm:"))
@@ -975,7 +1096,7 @@ async def delete_ask(callback: CallbackQuery, hub: JournalHub) -> None:
         return
     item, _ = found
     kb = InlineKeyboardBuilder()
-    kb.button(text="🗑 Да, удалить", callback_data=f"j:rmy:{item['id']}")
+    kb.button(text="🗑 Да, удалить", callback_data=f"j:rmy:{item['id']}", style="danger")
     kb.button(text="Отмена", callback_data=f"j:h:{item['id']}")
     await callback.answer()
     await show(callback, f"Удалить сданную работу по «{clean(item.get('theme'), 200)}»?", kb.as_markup())
@@ -1005,7 +1126,7 @@ async def channel_ask(callback: CallbackQuery, cfg: Config, hub: JournalHub) -> 
         return
     item, _ = found
     kb = InlineKeyboardBuilder()
-    kb.button(text="📢 Опубликовать", callback_data=f"j:chy:{item['id']}")
+    kb.button(text="📢 Опубликовать", callback_data=f"j:chy:{item['id']}", style="primary")
     kb.button(text="Отмена", callback_data=f"j:h:{item['id']}")
     await callback.answer()
     await show(
@@ -1127,15 +1248,27 @@ async def build_tomorrow(
     Возвращает текст, кнопки и флаг «есть о чём сообщить» (для вечерней сводки).
     """
     day = datetime.now(ZoneInfo(cfg.timezone)).date() + timedelta(days=offset)
-    lessons = await client.schedule(day)
+    problems: list[str] = []
 
+    async def safe(what: str, action, default):
+        # Одна сломанная часть (например, расписание) не должна ронять всю сводку.
+        try:
+            return await action
+        except AuthError:
+            raise
+        except (JournalError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+            log.warning("Сводка: %s не загрузилось: %s", what, e)
+            problems.append(f"⚠️ {what} не загрузилось: {html.escape(str(e)[:150])}")
+            return default
+
+    lessons = await safe("Расписание", client.schedule(day), [])
     pending: list[tuple[dict, int]] = []
     overdue = 0
-    for type_ in (HOMEWORK, LAB):
-        items = await all_homework(client, CURRENT, type_)
+    for type_, name in ((HOMEWORK, "Домашки"), (LAB, "Лабораторные")):
+        items = await safe(name, all_homework(client, CURRENT, type_), [])
         hub.remember(user_id, items, (type_, CURRENT, 1))
         pending += [(item, type_) for item in items]
-        overdue += len(await all_homework(client, OVERDUE, type_, max_pages=3))
+        overdue += len(await safe(f"{name} (просроченные)", all_homework(client, OVERDUE, type_, max_pages=3), []))
 
     subjects = [lesson_subject(lesson) for lesson in lessons]
     due, for_lessons = [], []
@@ -1182,12 +1315,19 @@ async def build_tomorrow(
         lines.append(f"\nЕщё текущих заданий: {other} — /hw")
     if overdue:
         lines.append(f"⚠️ Просрочено: {overdue}")
+    if problems:
+        lines.append("")
+        lines += problems
     text = "\n".join(lines)
 
     kb = InlineKeyboardBuilder()
     shown = (due + for_lessons)[:8]
     for item in shown:
-        kb.button(text=f"📌 {subject(item)} — {item.get('theme') or ''}"[:60], callback_data=f"j:h:{item['id']}")
+        kb.button(
+            text=f"📌 {subject(item)} — {item.get('theme') or ''}"[:60],
+            callback_data=f"j:h:{item['id']}",
+            style="danger" if item in due else "primary",
+        )
     kb.button(text="📅 Расписание", callback_data=f"j:s:{offset}")
     kb.button(text="⬅️ Меню", callback_data=f"j:m:{HOMEWORK}")
     kb.adjust(*([1] * len(shown)), 2)
@@ -1483,6 +1623,35 @@ async def send_digests(bot: Bot, cfg: Config, store: Store, hub: JournalHub, now
                 await _notify(bot, user_id, text, kb)
 
 
+UPDATE_TEXT = (
+    "🆕 <b>Бот обновился!</b>\n\n"
+    "👇 Внизу экрана теперь кнопки — команды вводить не нужно:\n"
+    "🌙 <b>Что на завтра</b> — уроки и какие домашки сделать\n"
+    "📤 <b>Сдать домашку</b> — выберите задание и пришлите файл\n"
+    "📝 Домашки · 📅 Расписание · ⭐ Оценки\n\n"
+    "💡 Сделали домашку? Просто пришлите файл или фото в этот чат — бот спросит, "
+    "к какому заданию, и отправит в журнал.\n"
+    "Если что-то не работает — нажмите 🩺 <b>Проверка</b>."
+)
+
+
+async def announce_update(bot: Bot, cfg: Config, store: Store, hub: JournalHub) -> None:
+    """После обновления один раз присылаем каждому новую клавиатуру и что изменилось."""
+    marker = zlib.crc32(BOT_VERSION.encode())
+    await asyncio.sleep(5)
+    for user_id in store.journal_user_ids():
+        if not cfg.can_use_journal(user_id) or (store.is_blocked(user_id) and not cfg.is_admin(user_id)):
+            continue
+        if marker in store.journal_seen(user_id, "version"):
+            continue
+        store.add_journal_seen(user_id, "version", [marker])
+        try:
+            await bot.send_message(user_id, UPDATE_TEXT, reply_markup=main_keyboard(cfg, user_id, True))
+        except TelegramAPIError as e:
+            log.info("Не удалось сообщить %s об обновлении: %s", user_id, e)
+        await asyncio.sleep(0.1)
+
+
 async def set_commands(bot: Bot, cfg: Config) -> None:
     from aiogram.types import BotCommand, BotCommandScopeChat, MenuButtonCommands
 
@@ -1493,6 +1662,7 @@ async def set_commands(bot: Bot, cfg: Config) -> None:
         BotCommand(command="schedule", description="Расписание (можно «/schedule завтра»)"),
         BotCommand(command="marks", description="Оценки"),
         BotCommand(command="settings", description="Настройки уведомлений"),
+        BotCommand(command="submit", description="Сдать домашку"),
         BotCommand(command="check", description="Проверить связь с журналом"),
         BotCommand(command="login", description="Войти в журнал"),
         BotCommand(command="logout", description="Выйти из журнала"),
