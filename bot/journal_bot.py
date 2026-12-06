@@ -56,7 +56,7 @@ log = logging.getLogger(__name__)
 router = Router(name="journal")
 
 # Меняется с каждым обновлением: по ней видно, что на сервере свежая версия (/check, /help).
-BOT_VERSION = "2026-12-07.2"
+BOT_VERSION = "2026-12-07.3"
 
 STATUS_TITLES = {
     CURRENT: "📝 Текущие",

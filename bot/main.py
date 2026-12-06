@@ -44,7 +44,8 @@ JOURNAL_HELP = (
 ADMIN_HELP = (
     "👑 <b>Администратор</b>\n"
     "/users — все пользователи бота: карточка, блокировка, отвязка журнала\n"
-    "/find &lt;имя, @username, ID, группа&gt; — найти пользователя"
+    "/find &lt;имя, @username, ID, группа&gt; — найти пользователя\n"
+    "/id — ваш Telegram ID и права"
 )
 
 NEWS_HELP = (
@@ -175,6 +176,20 @@ async def start(message: Message, cfg: Config, hub: JournalHub) -> None:
         help_text(cfg, message.from_user.id),
         reply_markup=journal_bot.keyboard_for(message, cfg, hub),
     )
+
+
+@base.message(Command("id"))
+async def my_id(message: Message, cfg: Config) -> None:
+    """Подсказка, если не видно админ-панели: совпадает ли ID с ADMIN_IDS в .env."""
+    user_id = message.from_user.id
+    if cfg.is_admin(user_id):
+        status = "👑 Вы администратор: вам доступны /users и кнопка «👥 Пользователи»."
+    else:
+        status = (
+            "Вы не администратор. Чтобы стать им, впишите этот ID в ADMIN_IDS в файле .env "
+            "на сервере и перезапустите бота: cd ~/jornal && sudo docker compose up -d"
+        )
+    await message.answer(f"Ваш Telegram ID: <code>{user_id}</code>\n{status}")
 
 
 @base.message(Command("cancel"))
