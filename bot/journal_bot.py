@@ -1,0 +1,1031 @@
+"""Электронный журнал Top Academy в Telegram.
+
+Домашки и лабораторные (списки, карточки, скачивание файлов, сдача ответа, удаление),
+расписание, оценки, публикация задания в канал и уведомления с настройками.
+"""
+
+import asyncio
+import base64
+import hashlib
+import html
+import logging
+import re
+import zlib
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import aiohttp
+from aiogram import Bot, F, Router
+from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, CommandObject, ExceptionTypeFilter, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    ErrorEvent,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+from cryptography.fernet import Fernet, InvalidToken
+
+from .config import Config
+from .db import Store
+from .journal import (
+    CHECKED,
+    CURRENT,
+    HOMEWORK,
+    LAB,
+    ON_REVIEW,
+    OVERDUE,
+    AuthError,
+    DownloadedFile,
+    JournalClient,
+    JournalError,
+)
+
+log = logging.getLogger(__name__)
+
+router = Router(name="journal")
+
+STATUS_TITLES = {
+    CURRENT: "📝 Текущие",
+    OVERDUE: "⏰ Просроченные",
+    ON_REVIEW: "🔍 На проверке",
+    CHECKED: "✅ Проверенные",
+}
+TYPE_TITLES = {HOMEWORK: "домашние задания", LAB: "лабораторные работы"}
+
+# Настройки уведомлений: ключ → подпись кнопки. По умолчанию всё включено.
+NOTIFY_OPTIONS = {
+    "homework": "🆕 Новые домашние задания",
+    "labs": "🧪 Новые лабораторные",
+    "marks": "⭐ Новые оценки",
+    "checked": "✅ ДЗ проверено (оценка и комментарий)",
+    "deadlines": "⏰ Напоминание о дедлайне за сутки",
+}
+NOTIFY_DEFAULTS = {name: True for name in NOTIFY_OPTIONS}
+# Какие записи «уже видел» сбрасывать при включении настройки,
+# чтобы после долгого перерыва не прилетела пачка старых уведомлений.
+NOTIFY_KINDS = {
+    "homework": ["new0"],
+    "labs": ["new1"],
+    "marks": ["marks"],
+    "checked": ["checked0", "checked1"],
+    "deadlines": [],
+}
+
+MARK_FIELDS = (
+    ("home_work_mark", "ДЗ"),
+    ("lab_work_mark", "лабораторная"),
+    ("class_work_mark", "работа на паре"),
+    ("control_work_mark", "контрольная"),
+    ("practical_work_mark", "практическая"),
+    ("final_work_mark", "итоговая"),
+)
+
+TIME_CHOICES = ((15, "15 мин"), (30, "30 мин"), (60, "1 ч"), (90, "1,5 ч"), (120, "2 ч"), (180, "3 ч"))
+# Ботам Telegram отдаёт на скачивание файлы не больше 20 МБ.
+TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+
+
+class JournalLogin(StatesGroup):
+    username = State()
+    password = State()
+
+
+class Submitting(StatesGroup):
+    answer = State()
+    time = State()
+
+
+# --- Хранилище сессий -----------------------------------------------------------------
+
+
+class Vault:
+    """Шифрует пароли от журнала в базе: без ключа из .env файл базы бесполезен."""
+
+    def __init__(self, secret: str):
+        key = base64.urlsafe_b64encode(hashlib.sha256(secret.encode()).digest())
+        self._fernet = Fernet(key)
+
+    def encrypt(self, value: str) -> str:
+        return self._fernet.encrypt(value.encode()).decode()
+
+    def decrypt(self, value: str) -> str | None:
+        try:
+            return self._fernet.decrypt(value.encode()).decode()
+        except InvalidToken:
+            return None
+
+
+class JournalHub:
+    def __init__(self, cfg: Config, store: Store):
+        self.cfg = cfg
+        self.store = store
+        self.vault = Vault(cfg.journal_secret)
+        self.http: aiohttp.ClientSession | None = None
+        self._clients: dict[int, JournalClient] = {}
+        # Последние показанные задания: user → id → (задание, (type, status, page)).
+        self._items: dict[int, dict[int, tuple[dict, tuple[int, int, int]]]] = {}
+        # Кому уже сообщили, что пароль перестал подходить.
+        self.auth_warned: set[int] = set()
+
+    async def start(self) -> None:
+        self.http = aiohttp.ClientSession(
+            trust_env=True, timeout=aiohttp.ClientTimeout(total=90, connect=20)
+        )
+
+    async def close(self) -> None:
+        if self.http:
+            await self.http.close()
+
+    def _new_client(self, username: str, password: str) -> JournalClient:
+        return JournalClient(
+            self.http,
+            username,
+            password,
+            api_url=self.cfg.journal_api_url,
+            app_key=self.cfg.journal_app_key,
+        )
+
+    def client(self, user_id: int) -> JournalClient | None:
+        if user_id in self._clients:
+            return self._clients[user_id]
+        account = self.store.journal_account(user_id)
+        if account is None:
+            return None
+        password = self.vault.decrypt(account[1])
+        if password is None:
+            log.warning("Не удалось расшифровать пароль пользователя %s (сменился ключ?)", user_id)
+            return None
+        self._clients[user_id] = self._new_client(account[0], password)
+        return self._clients[user_id]
+
+    async def login(self, user_id: int, username: str, password: str) -> JournalClient:
+        client = self._new_client(username, password)
+        await client.login()
+        self.store.save_journal_account(user_id, client.username, self.vault.encrypt(password))
+        self._clients[user_id] = client
+        self.auth_warned.discard(user_id)
+        return client
+
+    def logout(self, user_id: int) -> None:
+        self.store.delete_journal_account(user_id)
+        self._clients.pop(user_id, None)
+        self._items.pop(user_id, None)
+
+    def remember(self, user_id: int, items: list[dict], ctx: tuple[int, int, int]) -> None:
+        cache = self._items.setdefault(user_id, {})
+        if len(cache) > 300:
+            cache.clear()
+        for item in items:
+            if "id" in item:
+                cache[int(item["id"])] = (item, ctx)
+
+    def lookup(self, user_id: int, hw_id: int) -> tuple[dict, tuple[int, int, int]] | None:
+        return self._items.get(user_id, {}).get(hw_id)
+
+
+# --- Форматирование ---------------------------------------------------------------------
+
+
+def clean(value, limit: int = 1500) -> str:
+    """Текст из журнала → безопасный HTML для Telegram (теги убираем, длину режем)."""
+    if value is None:
+        return ""
+    text = re.sub(r"<br\s*/?>|</p>", "\n", str(value), flags=re.I)
+    text = html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return html.escape(text)
+
+
+def parse_date(value) -> date | None:
+    if not value:
+        return None
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def fmt_date(value) -> str:
+    day = parse_date(value)
+    return day.strftime("%d.%m.%Y") if day else clean(value)
+
+
+def stud(item: dict) -> dict:
+    return item.get("homework_stud") or {}
+
+
+def subject(item: dict) -> str:
+    return item.get("name_spec") or "Без предмета"
+
+
+def item_line(n: int, item: dict, status: int) -> str:
+    line = f"<b>{n}. {clean(subject(item), 80)}</b>\n{clean(item.get('theme'), 200) or '—'}\n"
+    details = []
+    if status in (CURRENT, OVERDUE) and item.get("completion_time"):
+        details.append(f"🗓 до {fmt_date(item['completion_time'])}")
+    mark = stud(item).get("mark")
+    if mark is not None:
+        details.append(f"⭐ {clean(mark)}")
+    if item.get("fio_teach"):
+        details.append(f"👤 {clean(item['fio_teach'], 60)}")
+    return line + " · ".join(details)
+
+
+def card_text(item: dict, status: int) -> str:
+    lines = [
+        f"<b>{clean(subject(item), 100)}</b> · {STATUS_TITLES.get(status, '')}",
+        f"📌 <b>Тема:</b> {clean(item.get('theme'), 500) or '—'}",
+    ]
+    if item.get("fio_teach"):
+        lines.append(f"👤 {clean(item['fio_teach'])}")
+    dates = []
+    if item.get("creation_time"):
+        dates.append(f"выдано {fmt_date(item['creation_time'])}")
+    if item.get("completion_time"):
+        dates.append(f"сдать до {fmt_date(item['completion_time'])}")
+    if dates:
+        lines.append("🗓 " + ", ".join(dates))
+    if item.get("comment"):
+        lines.append(f"💬 {clean(item['comment'], 1200)}")
+    if item.get("file_path"):
+        lines.append("📎 К заданию приложен файл")
+
+    answer = stud(item)
+    if answer:
+        lines.append("\n<b>Ваша работа</b>")
+        if answer.get("creation_time"):
+            lines.append(f"📤 Сдано {fmt_date(answer['creation_time'])}")
+        if answer.get("stud_answer"):
+            lines.append(f"✍️ {clean(answer['stud_answer'], 800)}")
+        if answer.get("file_path"):
+            lines.append("📎 Файл ответа загружен")
+        if answer.get("mark") is not None:
+            lines.append(f"⭐ <b>Оценка: {clean(answer['mark'])}</b>")
+    comment = item.get("homework_comment") or {}
+    if comment.get("text_comment"):
+        lines.append(f"🗨 <b>Преподаватель:</b> {clean(comment['text_comment'], 800)}")
+    return "\n".join(lines)
+
+
+def channel_text(item: dict) -> str:
+    lines = [
+        "📚 <b>Домашнее задание</b>",
+        f"<b>{clean(subject(item), 100)}</b>",
+        f"📌 {clean(item.get('theme'), 500) or '—'}",
+    ]
+    if item.get("completion_time"):
+        lines.append(f"🗓 Сдать до: {fmt_date(item['completion_time'])}")
+    if item.get("fio_teach"):
+        lines.append(f"👤 {clean(item['fio_teach'])}")
+    if item.get("comment"):
+        lines.append(f"💬 {clean(item['comment'], 2500)}")
+    return "\n".join(lines)
+
+
+# --- Клавиатуры ---------------------------------------------------------------------------
+
+
+def menu_keyboard(type_: int, counts: dict[int, int]) -> InlineKeyboardMarkup:
+    def label(status: int) -> str:
+        n = counts.get(status)
+        return STATUS_TITLES[status] + (f" ({n})" if n is not None else "")
+
+    kb = InlineKeyboardBuilder()
+    for status in (CURRENT, OVERDUE, ON_REVIEW, CHECKED):
+        kb.button(text=label(status), callback_data=f"j:l:{type_}:{status}:1")
+    if type_ == HOMEWORK:
+        kb.button(text="🧪 Лабораторные", callback_data=f"j:m:{LAB}")
+    else:
+        kb.button(text="📚 Домашние задания", callback_data=f"j:m:{HOMEWORK}")
+    kb.button(text="📅 Расписание", callback_data="j:s:0")
+    kb.button(text="⭐ Оценки", callback_data="j:mk")
+    kb.button(text="⚙️ Уведомления", callback_data="j:set")
+    kb.button(text="🔄 Обновить", callback_data=f"j:m:{type_}")
+    kb.button(text="🚪 Выйти из журнала", callback_data="j:out")
+    kb.adjust(2, 2, 1, 2, 2, 1)
+    return kb.as_markup()
+
+
+def card_keyboard(item: dict, ctx: tuple[int, int, int], cfg: Config, user_id: int) -> InlineKeyboardMarkup:
+    type_, status, page = ctx
+    hw_id = item["id"]
+    kb = InlineKeyboardBuilder()
+    sizes = []
+    if item.get("file_path"):
+        kb.button(text="📥 Скачать задание", callback_data=f"j:dt:{hw_id}")
+        sizes.append(1)
+    if stud(item).get("file_path"):
+        kb.button(text="📎 Мой ответ", callback_data=f"j:ds:{hw_id}")
+        sizes.append(1)
+    if status in (CURRENT, OVERDUE):
+        kb.button(text="📤 Сдать работу", callback_data=f"j:sb:{hw_id}")
+        sizes.append(1)
+    if status == ON_REVIEW and stud(item).get("id"):
+        kb.button(text="🗑 Удалить ответ", callback_data=f"j:rm:{hw_id}")
+        sizes.append(1)
+    if cfg.channel_id and cfg.is_admin(user_id):
+        kb.button(text="📢 Опубликовать в канал", callback_data=f"j:ch:{hw_id}")
+        sizes.append(1)
+    kb.button(text="⬅️ К списку", callback_data=f"j:l:{type_}:{status}:{page}")
+    sizes.append(1)
+    kb.adjust(*sizes)
+    return kb.as_markup()
+
+
+def settings_keyboard(settings: dict[str, bool]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for name, title in NOTIFY_OPTIONS.items():
+        kb.button(text=("🔔 " if settings[name] else "🔕 ") + title, callback_data=f"j:tg:{name}")
+    kb.button(text="⬅️ Меню", callback_data=f"j:m:{HOMEWORK}")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def back_to_menu() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="⬅️ Меню", callback_data=f"j:m:{HOMEWORK}")
+    return kb.as_markup()
+
+
+# --- Общие помощники ---------------------------------------------------------------------
+
+
+async def show(target: Message | CallbackQuery, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
+    """В ответ на кнопку редактирует сообщение, в ответ на команду присылает новое."""
+    if isinstance(target, CallbackQuery):
+        # Сообщения старше 48 часов Telegram отдаёт без текста — их не отредактировать.
+        if isinstance(target.message, Message):
+            try:
+                await target.message.edit_text(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+                return
+            except TelegramBadRequest as e:
+                if "not modified" in str(e):
+                    return
+        target = target.message
+    await target.answer(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+
+
+async def require_client(target: Message | CallbackQuery, hub: JournalHub) -> JournalClient | None:
+    client = hub.client(target.from_user.id)
+    if client is None:
+        text = "Сначала войдите в журнал: /login"
+        if isinstance(target, CallbackQuery):
+            await target.answer(text, show_alert=True)
+        else:
+            await target.answer(text)
+    return client
+
+
+async def cached_item(callback: CallbackQuery, hub: JournalHub) -> tuple[dict, tuple[int, int, int]] | None:
+    found = hub.lookup(callback.from_user.id, int(callback.data.rsplit(":", 1)[1]))
+    if found is None:
+        await callback.answer("Список устарел — откройте его заново.", show_alert=True)
+    return found
+
+
+@router.errors(ExceptionTypeFilter(JournalError, aiohttp.ClientError, asyncio.TimeoutError))
+async def journal_failed(event: ErrorEvent) -> None:
+    exc = event.exception
+    if isinstance(exc, AuthError):
+        text = f"🔐 {exc}\nВойдите заново: /login"
+    elif isinstance(exc, JournalError):
+        text = f"⚠️ {exc}"
+    else:
+        log.warning("Журнал недоступен: %r", exc)
+        text = "⚠️ Журнал не отвечает. Попробуйте чуть позже."
+    update = event.update
+    message = update.message or (update.callback_query and update.callback_query.message)
+    if update.callback_query:
+        try:
+            await update.callback_query.answer()
+        except TelegramAPIError:
+            pass
+    if message:
+        await message.answer(text, parse_mode=None)
+
+
+# --- Вход и выход --------------------------------------------------------------------------
+
+
+@router.message(Command("login"), F.chat.type == ChatType.PRIVATE)
+async def login_start(message: Message, state: FSMContext) -> None:
+    await state.set_state(JournalLogin.username)
+    await message.answer(
+        "Введите логин от электронного журнала (тот же, что на journal.top-academy.ru).\n"
+        "/cancel — отмена."
+    )
+
+
+@router.message(Command("logout"))
+async def logout_cmd(message: Message, state: FSMContext, hub: JournalHub) -> None:
+    await state.clear()
+    hub.logout(message.from_user.id)
+    await message.answer("🚪 Вы вышли из журнала, логин и пароль удалены из бота.")
+
+
+@router.message(StateFilter(JournalLogin.username), F.text, ~F.text.startswith("/"))
+async def login_username(message: Message, state: FSMContext) -> None:
+    await state.update_data(username=message.text.strip())
+    await state.set_state(JournalLogin.password)
+    await message.answer("Теперь пароль. Сообщение с паролем я сразу удалю из чата.")
+
+
+@router.message(StateFilter(JournalLogin.password), F.text, ~F.text.startswith("/"))
+async def login_password(message: Message, state: FSMContext, hub: JournalHub) -> None:
+    username = (await state.get_data())["username"]
+    await state.clear()
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        pass
+    wait = await message.answer("🔐 Вхожу в журнал…")
+    try:
+        client = await hub.login(message.from_user.id, username, message.text)
+    except AuthError as e:
+        await wait.edit_text(f"❌ {html.escape(str(e))}\nПопробуйте ещё раз: /login")
+        return
+    await wait.delete()
+    await message.answer(
+        "✅ Готово! Пароль сохранён в зашифрованном виде — бот сам продлевает вход.\n"
+        "Уведомления о новых ДЗ и оценках включены, настроить — /settings."
+    )
+    await send_menu(message, client, HOMEWORK)
+
+
+@router.callback_query(F.data == "j:out")
+async def logout_button(callback: CallbackQuery, state: FSMContext, hub: JournalHub) -> None:
+    await state.clear()
+    hub.logout(callback.from_user.id)
+    await show(callback, "🚪 Вы вышли из журнала, логин и пароль удалены из бота.\nВойти снова: /login")
+    await callback.answer()
+
+
+# --- Меню и списки ----------------------------------------------------------------------------
+
+
+async def send_menu(target: Message | CallbackQuery, client: JournalClient, type_: int) -> None:
+    info = await client.user_info()
+    counts = await client.homework_counts(type_)
+    who = " · ".join(clean(x) for x in (info.get("full_name"), info.get("group_name")) if x)
+    text = f"📚 <b>Электронный журнал</b>\n{who}\n\nРаздел: <b>{TYPE_TITLES[type_]}</b>"
+    await show(target, text, menu_keyboard(type_, counts))
+
+
+@router.message(Command("journal", "menu"))
+async def menu_cmd(message: Message, state: FSMContext, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        await send_menu(message, client, HOMEWORK)
+
+
+@router.callback_query(F.data.startswith("j:m:"))
+async def menu_button(callback: CallbackQuery, hub: JournalHub) -> None:
+    if client := await require_client(callback, hub):
+        await callback.answer()
+        await send_menu(callback, client, int(callback.data.split(":")[2]))
+
+
+async def send_list(
+    target: Message | CallbackQuery, hub: JournalHub, client: JournalClient, type_: int, status: int, page: int
+) -> None:
+    result = await client.homework(status, type_, page)
+    hub.remember(target.from_user.id, result.items, (type_, status, page))
+    title = f"{STATUS_TITLES[status]} {TYPE_TITLES[type_]}"
+    if page > 1:
+        title += f", стр. {page}"
+    if result.items:
+        body = "\n\n".join(item_line((page - 1) * 6 + n, item, status) for n, item in enumerate(result.items, 1))
+    else:
+        body = "Здесь пусто 🎉"
+    text = f"<b>{title}</b>\n\n{body}"
+    if len(text) > 4000:
+        text = text[:3990] + "…"
+
+    kb = InlineKeyboardBuilder()
+    for n, item in enumerate(result.items, (page - 1) * 6 + 1):
+        label = f"{n}. {subject(item)} — {item.get('theme') or ''}"
+        kb.button(text=label[:60], callback_data=f"j:h:{item['id']}")
+    nav = 0
+    if page > 1:
+        kb.button(text="◀️ Назад", callback_data=f"j:l:{type_}:{status}:{page - 1}")
+        nav += 1
+    if result.has_next:
+        kb.button(text="Дальше ▶️", callback_data=f"j:l:{type_}:{status}:{page + 1}")
+        nav += 1
+    kb.button(text="⬅️ Меню", callback_data=f"j:m:{type_}")
+    kb.adjust(*([1] * len(result.items)), *([nav] if nav else []), 1)
+    await show(target, text, kb.as_markup())
+
+
+@router.message(Command("hw"))
+async def hw_cmd(message: Message, state: FSMContext, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        await send_list(message, hub, client, HOMEWORK, CURRENT, 1)
+
+
+@router.callback_query(F.data.startswith("j:l:"))
+async def list_button(callback: CallbackQuery, hub: JournalHub) -> None:
+    if client := await require_client(callback, hub):
+        _, _, type_, status, page = callback.data.split(":")
+        await callback.answer()
+        await send_list(callback, hub, client, int(type_), int(status), int(page))
+
+
+@router.callback_query(F.data.startswith("j:h:"))
+async def card_button(callback: CallbackQuery, cfg: Config, hub: JournalHub) -> None:
+    if (found := await cached_item(callback, hub)) is None:
+        return
+    item, ctx = found
+    await callback.answer()
+    await show(callback, card_text(item, ctx[1]), card_keyboard(item, ctx, cfg, callback.from_user.id))
+
+
+# --- Файлы ---------------------------------------------------------------------------------------
+
+
+@router.callback_query(F.data.startswith("j:dt:") | F.data.startswith("j:ds:"))
+async def download_button(callback: CallbackQuery, bot: Bot, hub: JournalHub) -> None:
+    if (client := await require_client(callback, hub)) is None:
+        return
+    if (found := await cached_item(callback, hub)) is None:
+        return
+    item, _ = found
+    source = item if callback.data.startswith("j:dt:") else stud(item)
+    path = source.get("file_path")
+    if not path:
+        await callback.answer("Файла нет.", show_alert=True)
+        return
+    await callback.answer("Скачиваю…")
+    await bot.send_chat_action(callback.message.chat.id, "upload_document")
+    caption = f"{clean(subject(item), 100)} — {clean(item.get('theme'), 600)}"
+    try:
+        file = await client.download(path, source.get("filename"))
+    except JournalError as e:
+        await callback.message.answer(
+            f"⚠️ {html.escape(str(e))}\nПопробуйте открыть файл по ссылке: {html.escape(client.file_url(path))}"
+        )
+        return
+    await callback.message.answer_document(BufferedInputFile(file.data, file.name), caption=caption)
+
+
+# --- Сдача работы ---------------------------------------------------------------------------------
+
+
+@router.callback_query(F.data.startswith("j:sb:"))
+async def submit_start(callback: CallbackQuery, state: FSMContext, hub: JournalHub) -> None:
+    if (found := await cached_item(callback, hub)) is None:
+        return
+    item, _ = found
+    await state.set_state(Submitting.answer)
+    await state.update_data(hw_id=item["id"])
+    await callback.answer()
+    await callback.message.answer(
+        f"📤 Сдаём «{clean(item.get('theme'), 200)}» ({clean(subject(item), 80)}).\n\n"
+        "Пришлите ответ одним сообщением: файл (документ или фото) и/или текст. "
+        "Текст можно написать подписью к файлу.\n"
+        "Журнал принимает один файл — если их несколько, упакуйте в zip-архив.\n"
+        "/cancel — отмена."
+    )
+
+
+@router.message(StateFilter(Submitting.answer), F.document | F.photo | F.text, ~F.text.startswith("/"))
+async def submit_answer(message: Message, state: FSMContext) -> None:
+    file_id = file_name = None
+    if message.document:
+        if (message.document.file_size or 0) > TG_DOWNLOAD_LIMIT:
+            await message.answer(
+                "Telegram даёт ботам скачивать файлы только до 20 МБ. "
+                "Сожмите файл или загрузите его на диск и пришлите ссылку текстом."
+            )
+            return
+        file_id = message.document.file_id
+        file_name = message.document.file_name or "answer"
+    elif message.photo:
+        file_id = message.photo[-1].file_id
+        file_name = f"photo_{message.message_id}.jpg"
+    text = (message.text or message.caption or "").strip()
+    if not file_id and not text:
+        await message.answer("Пришлите файл или текст ответа.")
+        return
+    await state.update_data(file_id=file_id, file_name=file_name, text=text)
+    await state.set_state(Submitting.time)
+
+    summary = []
+    if file_name:
+        summary.append(f"📎 {html.escape(file_name)}")
+    if text:
+        summary.append(f"✍️ {html.escape(text[:300])}")
+    kb = InlineKeyboardBuilder()
+    for minutes, label in TIME_CHOICES:
+        kb.button(text=label, callback_data=f"j:t:{minutes}")
+    kb.button(text="❌ Отмена", callback_data="j:t:x")
+    kb.adjust(3, 3, 1)
+    await message.answer(
+        "Отправлю в журнал:\n" + "\n".join(summary) + "\n\n⏱ Сколько времени заняло задание? "
+        "Нажмите — и работа уйдёт на проверку.",
+        reply_markup=kb.as_markup(),
+    )
+
+
+@router.message(StateFilter(Submitting.time), ~F.text.startswith("/"))
+async def submit_waiting_time(message: Message) -> None:
+    await message.answer("Выберите время кнопкой выше или /cancel для отмены.")
+
+
+@router.callback_query(StateFilter(Submitting.time), F.data.startswith("j:t:"))
+async def submit_send(callback: CallbackQuery, state: FSMContext, bot: Bot, hub: JournalHub) -> None:
+    choice = callback.data.split(":")[2]
+    if choice == "x":
+        await state.clear()
+        await show(callback, "Отменено.")
+        await callback.answer()
+        return
+    if (client := await require_client(callback, hub)) is None:
+        return
+    data = await state.get_data()
+    await state.clear()
+    await callback.answer("Отправляю…")
+    if isinstance(callback.message, Message):
+        await callback.message.edit_reply_markup(reply_markup=None)
+    file = None
+    if data.get("file_id"):
+        buffer = await bot.download(data["file_id"])
+        file = DownloadedFile(data["file_name"], buffer.read())
+    await client.submit(data["hw_id"], data.get("text") or None, file, int(choice))
+    await callback.message.answer("✅ Работа отправлена на проверку!", reply_markup=back_to_menu())
+
+
+@router.callback_query(F.data.startswith("j:t:"))
+async def submit_stale(callback: CallbackQuery) -> None:
+    await callback.answer("Эта отправка уже неактуальна.", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("j:rm:"))
+async def delete_ask(callback: CallbackQuery, hub: JournalHub) -> None:
+    if (found := await cached_item(callback, hub)) is None:
+        return
+    item, _ = found
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🗑 Да, удалить", callback_data=f"j:rmy:{item['id']}")
+    kb.button(text="Отмена", callback_data=f"j:h:{item['id']}")
+    await callback.answer()
+    await show(callback, f"Удалить сданную работу по «{clean(item.get('theme'), 200)}»?", kb.as_markup())
+
+
+@router.callback_query(F.data.startswith("j:rmy:"))
+async def delete_confirm(callback: CallbackQuery, hub: JournalHub) -> None:
+    if (client := await require_client(callback, hub)) is None:
+        return
+    if (found := await cached_item(callback, hub)) is None:
+        return
+    item, ctx = found
+    await client.delete_answer(int(stud(item)["id"]))
+    await callback.answer("Удалено")
+    await send_list(callback, hub, client, ctx[0], ctx[1], 1)
+
+
+# --- Публикация в канал --------------------------------------------------------------------------
+
+
+@router.callback_query(F.data.startswith("j:ch:"))
+async def channel_ask(callback: CallbackQuery, cfg: Config, hub: JournalHub) -> None:
+    if not (cfg.channel_id and cfg.is_admin(callback.from_user.id)):
+        await callback.answer("Публикация доступна администратору, если задан CHANNEL_ID.", show_alert=True)
+        return
+    if (found := await cached_item(callback, hub)) is None:
+        return
+    item, _ = found
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📢 Опубликовать", callback_data=f"j:chy:{item['id']}")
+    kb.button(text="Отмена", callback_data=f"j:h:{item['id']}")
+    await callback.answer()
+    await show(
+        callback,
+        f"Так задание уйдёт в {html.escape(cfg.channel_id)}"
+        + (" (с файлом)" if item.get("file_path") else "")
+        + ":\n\n"
+        + channel_text(item),
+        kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("j:chy:"))
+async def channel_publish(callback: CallbackQuery, bot: Bot, cfg: Config, hub: JournalHub) -> None:
+    if not (cfg.channel_id and cfg.is_admin(callback.from_user.id)):
+        await callback.answer()
+        return
+    if (client := await require_client(callback, hub)) is None:
+        return
+    if (found := await cached_item(callback, hub)) is None:
+        return
+    item, ctx = found
+    await callback.answer("Публикую…")
+    text = channel_text(item)
+    try:
+        sent = await bot.send_message(cfg.channel_id, text, link_preview_options=NO_PREVIEW)
+        if item.get("file_path"):
+            try:
+                file = await client.download(item["file_path"], item.get("filename"))
+                await bot.send_document(
+                    cfg.channel_id, BufferedInputFile(file.data, file.name), reply_to_message_id=sent.message_id
+                )
+            except JournalError as e:
+                await callback.message.answer(f"⚠️ Текст опубликован, а файл нет: {html.escape(str(e))}")
+    except TelegramBadRequest as e:
+        await callback.message.answer(f"⚠️ Не удалось опубликовать: {html.escape(e.message)}")
+        return
+    link = f"\nhttps://t.me/{cfg.channel_id[1:]}/{sent.message_id}" if cfg.channel_id.startswith("@") else ""
+    kb = InlineKeyboardBuilder()
+    kb.button(text="⬅️ К заданию", callback_data=f"j:h:{item['id']}")
+    await show(callback, f"✅ Задание опубликовано в канал{link}", kb.as_markup())
+
+
+# --- Расписание и оценки ------------------------------------------------------------------------
+
+
+WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+
+
+async def send_schedule(target: Message | CallbackQuery, client: JournalClient, cfg: Config, offset: int) -> None:
+    day = datetime.now(ZoneInfo(cfg.timezone)).date() + timedelta(days=offset)
+    lessons = await client.schedule(day)
+    names = {0: "сегодня", 1: "завтра", -1: "вчера"}
+    title = f"📅 <b>Расписание на {WEEKDAYS[day.weekday()]}, {day:%d.%m}</b>"
+    if offset in names:
+        title += f" ({names[offset]})"
+    rows = []
+    for lesson in lessons:
+        start = str(lesson.get("started_at") or "")[:5]
+        end = str(lesson.get("finished_at") or "")[:5]
+        row = f"<b>{clean(lesson.get('lesson'))}. {start}–{end}</b> {clean(lesson.get('subject_name'), 100)}"
+        extra = [clean(lesson.get(k), 60) for k in ("teacher_name", "room_name") if lesson.get(k)]
+        if extra:
+            row += "\n    " + " · ".join(extra)
+        rows.append(row)
+    text = title + "\n\n" + ("\n".join(rows) if rows else "Пар нет 🎉")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="◀️", callback_data=f"j:s:{offset - 1}")
+    kb.button(text="Сегодня", callback_data="j:s:0")
+    kb.button(text="▶️", callback_data=f"j:s:{offset + 1}")
+    kb.button(text="⬅️ Меню", callback_data=f"j:m:{HOMEWORK}")
+    kb.adjust(3, 1)
+    await show(target, text, kb.as_markup())
+
+
+@router.message(Command("schedule"))
+async def schedule_cmd(message: Message, command: CommandObject, state: FSMContext, cfg: Config, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        offset = 1 if (command.args or "").strip().lower().startswith("завтра") else 0
+        await send_schedule(message, client, cfg, offset)
+
+
+@router.callback_query(F.data.startswith("j:s:"))
+async def schedule_button(callback: CallbackQuery, cfg: Config, hub: JournalHub) -> None:
+    if client := await require_client(callback, hub):
+        await callback.answer()
+        await send_schedule(callback, client, cfg, int(callback.data.split(":")[2]))
+
+
+def visit_marks(visit: dict) -> list[tuple[str, str]]:
+    return [(label, str(visit[field])) for field, label in MARK_FIELDS if visit.get(field) not in (None, "", 0)]
+
+
+async def send_marks(target: Message | CallbackQuery, client: JournalClient) -> None:
+    visits = await client.visits()
+    visits.sort(key=lambda v: (str(v.get("date_visit") or ""), v.get("lesson_number") or 0), reverse=True)
+    rows = []
+    per_subject: dict[str, list[float]] = {}
+    for visit in visits:
+        marks = visit_marks(visit)
+        for _, value in marks:
+            try:
+                per_subject.setdefault(visit.get("spec_name") or "—", []).append(float(value))
+            except ValueError:
+                pass
+        if marks and len(rows) < 20:
+            joined = ", ".join(f"{label} <b>{clean(value)}</b>" for label, value in marks)
+            rows.append(f"{fmt_date(visit.get('date_visit'))[:5]} · {clean(visit.get('spec_name'), 60)}: {joined}")
+    text = "⭐ <b>Последние оценки</b>\n\n" + ("\n".join(rows) if rows else "Оценок пока нет.")
+    if per_subject:
+        averages = sorted(per_subject.items(), key=lambda kv: kv[0])
+        text += "\n\n📊 <b>Средний балл</b>\n" + "\n".join(
+            f"{clean(name, 60)}: <b>{sum(v) / len(v):.2f}</b>" for name, v in averages
+        )
+    if len(text) > 4000:
+        text = text[:3990] + "…"
+    await show(target, text, back_to_menu())
+
+
+@router.message(Command("marks"))
+async def marks_cmd(message: Message, state: FSMContext, hub: JournalHub) -> None:
+    await state.clear()
+    if client := await require_client(message, hub):
+        await send_marks(message, client)
+
+
+@router.callback_query(F.data == "j:mk")
+async def marks_button(callback: CallbackQuery, hub: JournalHub) -> None:
+    if client := await require_client(callback, hub):
+        await callback.answer()
+        await send_marks(callback, client)
+
+
+# --- Настройки уведомлений ---------------------------------------------------------------------
+
+
+def settings_text(cfg: Config) -> str:
+    return (
+        "⚙️ <b>Уведомления</b>\n\n"
+        f"Бот проверяет журнал раз в {cfg.journal_check_minutes} мин и пишет вам, когда что-то "
+        "появилось. Нажмите на пункт, чтобы включить 🔔 или выключить 🔕 его."
+    )
+
+
+@router.message(Command("settings"))
+async def settings_cmd(message: Message, state: FSMContext, cfg: Config, store: Store, hub: JournalHub) -> None:
+    await state.clear()
+    if await require_client(message, hub):
+        settings = store.journal_settings(message.from_user.id, NOTIFY_DEFAULTS)
+        await show(message, settings_text(cfg), settings_keyboard(settings))
+
+
+@router.callback_query(F.data == "j:set")
+async def settings_button(callback: CallbackQuery, cfg: Config, store: Store) -> None:
+    settings = store.journal_settings(callback.from_user.id, NOTIFY_DEFAULTS)
+    await callback.answer()
+    await show(callback, settings_text(cfg), settings_keyboard(settings))
+
+
+@router.callback_query(F.data.startswith("j:tg:"))
+async def settings_toggle(callback: CallbackQuery, cfg: Config, store: Store) -> None:
+    name = callback.data.split(":")[2]
+    if name not in NOTIFY_OPTIONS:
+        await callback.answer()
+        return
+    user_id = callback.from_user.id
+    enabled = not store.journal_settings(user_id, NOTIFY_DEFAULTS)[name]
+    store.set_journal_setting(user_id, name, enabled)
+    if enabled:
+        for kind in NOTIFY_KINDS[name]:
+            store.clear_journal_seen(user_id, kind)
+    await callback.answer(("🔔 Включено: " if enabled else "🔕 Выключено: ") + NOTIFY_OPTIONS[name])
+    await show(callback, settings_text(cfg), settings_keyboard(store.journal_settings(user_id, NOTIFY_DEFAULTS)))
+
+
+# --- Фоновые уведомления ----------------------------------------------------------------------
+
+
+def _fresh(store: Store, user_id: int, kind: str, ids: list[int]) -> list[int]:
+    """Возвращает id, которых пользователь ещё не видел, и запоминает их.
+
+    При первой проверке всё текущее запоминается молча, чтобы не прислать сразу
+    десятки уведомлений о старых заданиях.
+    """
+    seen = store.journal_seen(user_id, kind)
+    if not seen:
+        store.add_journal_seen(user_id, kind, ids + [0])
+        return []
+    fresh = [i for i in ids if i not in seen]
+    store.add_journal_seen(user_id, kind, fresh)
+    return fresh
+
+
+def _open_button(hw_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Открыть", callback_data=f"j:h:{hw_id}")
+    return kb.as_markup()
+
+
+async def _notify(bot: Bot, user_id: int, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
+    try:
+        await bot.send_message(user_id, text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+    except TelegramAPIError as e:
+        log.warning("Не удалось отправить уведомление %s: %s", user_id, e)
+
+
+async def check_user(bot: Bot, cfg: Config, store: Store, hub: JournalHub, user_id: int) -> None:
+    client = hub.client(user_id)
+    if client is None:
+        return
+    settings = store.journal_settings(user_id, NOTIFY_DEFAULTS)
+
+    for type_, option in ((HOMEWORK, "homework"), (LAB, "labs")):
+        if not settings[option]:
+            continue
+        page = await client.homework(CURRENT, type_)
+        hub.remember(user_id, page.items, (type_, CURRENT, 1))
+        by_id = {int(i["id"]): i for i in page.items}
+        for hw_id in _fresh(store, user_id, f"new{type_}", list(by_id)):
+            item = by_id[hw_id]
+            head = "🆕 <b>Новое домашнее задание</b>" if type_ == HOMEWORK else "🧪 <b>Новая лабораторная</b>"
+            deadline = f"\n🗓 Сдать до {fmt_date(item['completion_time'])}" if item.get("completion_time") else ""
+            await _notify(
+                bot,
+                user_id,
+                f"{head}\n<b>{clean(subject(item), 100)}</b>\n📌 {clean(item.get('theme'), 400)}{deadline}",
+                _open_button(hw_id),
+            )
+
+    if settings["checked"]:
+        for type_ in (HOMEWORK, LAB):
+            page = await client.homework(CHECKED, type_)
+            hub.remember(user_id, page.items, (type_, CHECKED, 1))
+            by_id = {int(i["id"]): i for i in page.items}
+            for hw_id in _fresh(store, user_id, f"checked{type_}", list(by_id)):
+                item = by_id[hw_id]
+                mark = stud(item).get("mark")
+                comment = (item.get("homework_comment") or {}).get("text_comment")
+                text = f"✅ <b>Работа проверена</b>\n<b>{clean(subject(item), 100)}</b>\n📌 {clean(item.get('theme'), 300)}"
+                if mark is not None:
+                    text += f"\n⭐ Оценка: <b>{clean(mark)}</b>"
+                if comment:
+                    text += f"\n🗨 {clean(comment, 800)}"
+                await _notify(bot, user_id, text, _open_button(hw_id))
+
+    if settings["marks"]:
+        visits = await client.visits()
+        found: dict[int, str] = {}
+        for visit in visits:
+            for label, value in visit_marks(visit):
+                key = "|".join(
+                    str(visit.get(k)) for k in ("date_visit", "lesson_number", "spec_id", "spec_name")
+                ) + f"|{label}|{value}"
+                found[zlib.crc32(key.encode())] = (
+                    f"• {fmt_date(visit.get('date_visit'))[:5]} {clean(visit.get('spec_name'), 60)}: "
+                    f"{label} <b>{clean(value)}</b>"
+                )
+        fresh = _fresh(store, user_id, "marks", list(found))
+        if fresh:
+            await _notify(bot, user_id, "⭐ <b>Новые оценки</b>\n" + "\n".join(found[k] for k in fresh[:30]))
+
+    if settings["deadlines"]:
+        tomorrow = datetime.now(ZoneInfo(cfg.timezone)).date() + timedelta(days=1)
+        seen = store.journal_seen(user_id, "deadline")
+        for type_ in (HOMEWORK, LAB):
+            page = await client.homework(CURRENT, type_)
+            for item in page.items:
+                hw_id = int(item["id"])
+                if parse_date(item.get("completion_time")) == tomorrow and hw_id not in seen:
+                    store.add_journal_seen(user_id, "deadline", [hw_id])
+                    hub.remember(user_id, [item], (type_, CURRENT, 1))
+                    await _notify(
+                        bot,
+                        user_id,
+                        f"⏰ <b>Завтра дедлайн</b>\n<b>{clean(subject(item), 100)}</b>\n"
+                        f"📌 {clean(item.get('theme'), 300)}\nРабота ещё не сдана.",
+                        _open_button(hw_id),
+                    )
+
+
+async def watcher(bot: Bot, cfg: Config, store: Store, hub: JournalHub) -> None:
+    interval = max(cfg.journal_check_minutes, 5) * 60
+    await asyncio.sleep(20)
+    while True:
+        for user_id in store.journal_user_ids():
+            if not cfg.can_use_journal(user_id):
+                continue
+            try:
+                await check_user(bot, cfg, store, hub, user_id)
+            except AuthError:
+                if user_id not in hub.auth_warned:
+                    hub.auth_warned.add(user_id)
+                    await _notify(
+                        bot,
+                        user_id,
+                        "🔐 Не получается войти в журнал — возможно, сменился пароль. "
+                        "Уведомления на паузе, войдите заново: /login",
+                    )
+            except Exception:
+                log.exception("Не удалось проверить журнал пользователя %s", user_id)
+            await asyncio.sleep(1)
+        await asyncio.sleep(interval)
+
+
+async def set_commands(bot: Bot, cfg: Config) -> None:
+    from aiogram.types import BotCommand
+
+    commands = [
+        BotCommand(command="journal", description="Электронный журнал"),
+        BotCommand(command="hw", description="Текущие домашние задания"),
+        BotCommand(command="schedule", description="Расписание (можно «/schedule завтра»)"),
+        BotCommand(command="marks", description="Оценки"),
+        BotCommand(command="settings", description="Настройки уведомлений"),
+        BotCommand(command="login", description="Войти в журнал"),
+        BotCommand(command="logout", description="Выйти из журнала"),
+    ]
+    if cfg.anthropic_api_key:
+        commands.append(BotCommand(command="new", description="Черновик поста для канала"))
+    commands.append(BotCommand(command="cancel", description="Отмена"))
+    await bot.set_my_commands(commands)

@@ -16,18 +16,32 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from . import journal_bot
 from .config import Config
 from .db import Post, Store
+from .journal_bot import JournalHub
 from .writer import Draft, Writer, WriterError
 
 log = logging.getLogger(__name__)
 
-HELP = (
-    "Я пишу посты для канала и присылаю их вам на модерацию.\n\n"
+JOURNAL_HELP = (
+    "📚 <b>Электронный журнал Top Academy</b>\n"
+    "/login — войти (логин и пароль от journal.top-academy.ru)\n"
+    "/journal — меню: домашки, лабораторные, расписание, оценки\n"
+    "/hw — текущие домашние задания\n"
+    "/schedule — расписание на сегодня, /schedule завтра — на завтра\n"
+    "/marks — последние оценки и средний балл\n"
+    "/settings — какие уведомления присылать\n"
+    "/logout — выйти и удалить пароль из бота\n\n"
+    "В карточке задания можно скачать файл, сдать работу (файл, фото или текст) "
+    "и удалить ответ, пока его не проверили."
+)
+
+NEWS_HELP = (
+    "📰 <b>Посты для канала</b>\n"
     "/new — найти новость и написать пост прямо сейчас\n"
-    "/new <тема> — пост на заданную тему\n"
-    "/cancel — отменить ввод правок\n\n"
-    "Посты по расписанию приходят в: {times} ({tz})."
+    "/new &lt;тема&gt; — пост на заданную тему\n"
+    "Черновики по расписанию приходят в: {times} ({tz})."
 )
 
 # Одна генерация за раз, чтобы расписание и /new не тратили токены параллельно.
@@ -82,7 +96,10 @@ async def notify_admins(bot: Bot, cfg: Config, text: str) -> None:
         await bot.send_message(admin, text, parse_mode=None)
 
 
-async def generate(bot: Bot, cfg: Config, store: Store, writer: Writer, topic: str | None = None) -> None:
+async def generate(bot: Bot, cfg: Config, store: Store, writer: Writer | None, topic: str | None = None) -> None:
+    if writer is None:
+        await notify_admins(bot, cfg, "⚠️ Не задан ANTHROPIC_API_KEY — писать посты нечем.")
+        return
     async with generation_lock:
         try:
             draft: Draft = await writer.write_news_post(store.recent(), topic)
@@ -121,31 +138,47 @@ async def scheduler(bot: Bot, cfg: Config, store: Store, writer: Writer) -> None
             log.exception("Не удалось подготовить пост по расписанию")
 
 
-router = Router()
+# base — команды для всех, кому открыт бот; router — посты для канала (только админы);
+# journal_bot.router — электронный журнал; fallback — всё, что не подошло.
+base = Router(name="base")
+router = Router(name="news")
+fallback_router = Router(name="fallback")
 
 
-@router.message(CommandStart())
+def help_text(cfg: Config, user_id: int) -> str:
+    parts = []
+    if cfg.can_use_journal(user_id):
+        parts.append(JOURNAL_HELP)
+    if cfg.is_admin(user_id) and cfg.anthropic_api_key:
+        parts.append(NEWS_HELP.format(times=", ".join(cfg.post_times), tz=cfg.timezone))
+    parts.append("/cancel — отменить текущее действие")
+    return "\n\n".join(parts)
+
+
+@base.message(CommandStart())
+@base.message(Command("help"))
 async def start(message: Message, cfg: Config) -> None:
-    await message.answer(
-        HELP.format(times=", ".join(cfg.post_times), tz=cfg.timezone), parse_mode=None
-    )
+    await message.answer(help_text(cfg, message.from_user.id))
+
+
+@base.message(Command("cancel"))
+async def cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer("Отменено.")
 
 
 @router.message(Command("new"))
 async def new_post(
-    message: Message, command: CommandObject, bot: Bot, cfg: Config, store: Store, writer: Writer
+    message: Message, command: CommandObject, bot: Bot, cfg: Config, store: Store, writer: Writer | None
 ) -> None:
+    if writer is None:
+        await message.answer("Посты для канала выключены: не задан ANTHROPIC_API_KEY в .env.")
+        return
     if generation_lock.locked():
         await message.answer("⏳ Уже пишу пост, подождите немного.")
         return
     await message.answer("🔎 Ищу новости и пишу пост, это займёт 1–3 минуты…")
     await generate(bot, cfg, store, writer, command.args)
-
-
-@router.message(Command("cancel"))
-async def cancel(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer("Отменено.")
 
 
 async def _draft_from_callback(callback: CallbackQuery, store: Store) -> Post | None:
@@ -160,6 +193,9 @@ async def _draft_from_callback(callback: CallbackQuery, store: Store) -> Post | 
 async def publish(callback: CallbackQuery, bot: Bot, cfg: Config, store: Store) -> None:
     post = await _draft_from_callback(callback, store)
     if post is None:
+        return
+    if not cfg.channel_id:
+        await callback.answer("Не задан CHANNEL_ID в .env — публиковать некуда.", show_alert=True)
         return
     try:
         sent = await send_post(bot, cfg.channel_id, post.text)
@@ -187,7 +223,7 @@ async def reject(callback: CallbackQuery, store: Store) -> None:
 
 
 @router.callback_query(F.data.startswith("next:"))
-async def another(callback: CallbackQuery, bot: Bot, cfg: Config, store: Store, writer: Writer) -> None:
+async def another(callback: CallbackQuery, bot: Bot, cfg: Config, store: Store, writer: Writer | None) -> None:
     post = await _draft_from_callback(callback, store)
     if post is None:
         return
@@ -230,12 +266,15 @@ async def ask_own_text(callback: CallbackQuery, state: FSMContext, store: Store)
 
 @router.message(StateFilter(Editing.feedback), F.text)
 async def apply_feedback(
-    message: Message, state: FSMContext, bot: Bot, cfg: Config, store: Store, writer: Writer
+    message: Message, state: FSMContext, bot: Bot, cfg: Config, store: Store, writer: Writer | None
 ) -> None:
     post = store.get((await state.get_data())["post_id"])
     await state.clear()
     if post is None or post.status != "draft":
         await message.answer("Этот черновик уже обработан.")
+        return
+    if writer is None:
+        await message.answer("Не задан ANTHROPIC_API_KEY — переписать пост нечем.")
         return
     await message.answer("✏️ Переписываю…")
     async with generation_lock:
@@ -259,27 +298,57 @@ async def apply_own_text(message: Message, state: FSMContext, bot: Bot, cfg: Con
     await send_draft(bot, cfg, store.get(post.id))
 
 
-@router.message()
-async def fallback(message: Message) -> None:
-    await message.answer("Используйте /new или /new <тема>. Справка — /start.")
+@fallback_router.message()
+async def fallback(message: Message, cfg: Config) -> None:
+    await message.answer("Не понял команду.\n\n" + help_text(cfg, message.from_user.id))
 
 
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = Config.from_env()
     store = Store(cfg.db_path)
-    writer = Writer(cfg.anthropic_api_key, cfg.model, cfg.effort, cfg.style_path)
+    writer = (
+        Writer(cfg.anthropic_api_key, cfg.model, cfg.effort, cfg.style_path)
+        if cfg.anthropic_api_key
+        else None
+    )
+    hub = JournalHub(cfg, store)
     bot = Bot(cfg.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
-    # Бот слушается только администраторов, остальных молча игнорирует.
-    router.message.filter(F.from_user.id.in_(cfg.admin_ids))
-    router.callback_query.filter(F.from_user.id.in_(cfg.admin_ids))
+    def allowed(event) -> bool:
+        user = event.from_user
+        return user is not None and (cfg.is_admin(user.id) or cfg.can_use_journal(user.id))
 
-    dp = Dispatcher(cfg=cfg, store=store, writer=writer)
+    def admin(event) -> bool:
+        return event.from_user is not None and cfg.is_admin(event.from_user.id)
+
+    def journal_user(event) -> bool:
+        return event.from_user is not None and cfg.can_use_journal(event.from_user.id)
+
+    # Чужих пользователей бот молча игнорирует.
+    for r, check in ((base, allowed), (router, admin), (journal_bot.router, journal_user), (fallback_router, allowed)):
+        r.message.filter(check)
+        r.callback_query.filter(check)
+
+    dp = Dispatcher(cfg=cfg, store=store, writer=writer, hub=hub)
+    dp.include_router(base)
+    if cfg.journal_enabled:
+        dp.include_router(journal_bot.router)
     dp.include_router(router)
+    dp.include_router(fallback_router)
 
-    scheduler_task = asyncio.create_task(scheduler(bot, cfg, store, writer))
+    await hub.start()
+    tasks = []
+    if writer is not None:
+        tasks.append(asyncio.create_task(scheduler(bot, cfg, store, writer)))
+    else:
+        log.info("ANTHROPIC_API_KEY не задан — посты для канала выключены")
+    if cfg.journal_enabled:
+        tasks.append(asyncio.create_task(journal_bot.watcher(bot, cfg, store, hub)))
+        await journal_bot.set_commands(bot, cfg)
     try:
         await dp.start_polling(bot)
     finally:
-        scheduler_task.cancel()
+        for task in tasks:
+            task.cancel()
+        await hub.close()

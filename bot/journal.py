@@ -1,0 +1,316 @@
+"""Клиент электронного журнала Top Academy (journal.top-academy.ru).
+
+Официального API у журнала нет: сайт ходит в msapi.top-academy.ru/api/v2, и этот
+модуль повторяет его запросы. Если академия что-то поменяет на своей стороне,
+править нужно здесь.
+"""
+
+import asyncio
+import logging
+import mimetypes
+import os
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, Callable
+from urllib.parse import unquote, urlsplit
+
+import aiohttp
+
+log = logging.getLogger(__name__)
+
+API_URL = "https://msapi.top-academy.ru/api/v2"
+JOURNAL_URL = "https://journal.top-academy.ru"
+# Публичный ключ веб-приложения журнала, он одинаковый у всех студентов.
+DEFAULT_APP_KEY = "6a56a5df2667e65aab73ce76d1dd737f7d1faef9c52e8b8c55ac75f565d8e8a6"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+# Больше бот всё равно не сможет отправить в Telegram.
+MAX_DOWNLOAD = 50 * 1024 * 1024
+
+# Параметр status в списке ДЗ
+OVERDUE, CHECKED, ON_REVIEW, CURRENT, DELETED = 0, 1, 2, 3, 5
+# Параметр type: домашние задания или лабораторные
+HOMEWORK, LAB = 0, 1
+
+
+class JournalError(Exception):
+    pass
+
+
+class AuthError(JournalError):
+    pass
+
+
+@dataclass
+class HomeworkPage:
+    items: list[dict]
+    page: int
+    total_pages: int | None
+
+    @property
+    def has_next(self) -> bool:
+        if self.total_pages is not None:
+            return self.page < self.total_pages
+        # Без метаданных журнал отдаёт по 6 заданий; полная страница — возможно, есть ещё.
+        return len(self.items) >= 6
+
+
+@dataclass
+class DownloadedFile:
+    name: str
+    data: bytes
+
+
+def _error_message(status: int, body: Any) -> str:
+    """Достаёт текст ошибки из ответа журнала (Yii отдаёт [{field, message}] или {message})."""
+    messages: list[str] = []
+    if isinstance(body, dict) and body.get("message"):
+        messages.append(str(body["message"]))
+    elif isinstance(body, list):
+        messages += [str(e["message"]) for e in body if isinstance(e, dict) and e.get("message")]
+    text = "; ".join(messages)
+    return f"Журнал ответил ошибкой {status}" + (f": {text}" if text else "")
+
+
+async def _read_json(resp: aiohttp.ClientResponse) -> Any:
+    try:
+        return await resp.json(content_type=None)
+    except ValueError:
+        return None
+
+
+class JournalClient:
+    """Сессия одного студента. Токен живёт недолго, поэтому при 401 клиент сам входит заново."""
+
+    def __init__(
+        self,
+        http: aiohttp.ClientSession,
+        username: str,
+        password: str,
+        *,
+        api_url: str = API_URL,
+        app_key: str = DEFAULT_APP_KEY,
+    ):
+        self.http = http
+        self.username = username.strip()
+        self.password = password
+        self.api_url = api_url.rstrip("/")
+        self.app_key = app_key
+        self._token: str | None = None
+        self._login_lock = asyncio.Lock()
+        self._user_info: dict | None = None
+
+    def _headers(self, auth: bool = True) -> dict[str, str]:
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Origin": JOURNAL_URL,
+            "Referer": JOURNAL_URL + "/",
+            "User-Agent": USER_AGENT,
+        }
+        if auth and self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        return headers
+
+    async def login(self) -> None:
+        payload = {
+            "application_key": self.app_key,
+            "id_city": None,
+            "username": self.username,
+            "password": self.password,
+        }
+        async with self.http.post(
+            f"{self.api_url}/auth/login", json=payload, headers=self._headers(auth=False)
+        ) as resp:
+            body = await _read_json(resp)
+            if resp.status in (400, 401, 403, 422):
+                raise AuthError("Неверный логин или пароль от журнала.")
+            if resp.status >= 400:
+                raise JournalError(_error_message(resp.status, body))
+        token = body.get("access_token") if isinstance(body, dict) else None
+        if not token:
+            raise AuthError("Журнал не выдал токен — проверьте логин и пароль.")
+        self._token = token
+
+    async def _relogin(self, stale_token: str | None) -> None:
+        async with self._login_lock:
+            # Пока ждали замок, токен мог обновить параллельный запрос.
+            if self._token is None or self._token == stale_token:
+                await self.login()
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        json: Any = None,
+        form: Callable[[], aiohttp.FormData] | None = None,
+    ) -> Any:
+        if self._token is None:
+            await self._relogin(None)
+        if params:
+            params = {k: v for k, v in params.items() if v is not None}
+        for attempt in range(2):
+            token = self._token
+            async with self.http.request(
+                method,
+                f"{self.api_url}/{path}",
+                params=params,
+                json=json,
+                # FormData нельзя отправить дважды, поэтому на повтор собираем заново.
+                data=form() if form else None,
+                headers=self._headers(),
+            ) as resp:
+                if resp.status in (401, 403) and attempt == 0:
+                    await self._relogin(token)
+                    continue
+                body = await _read_json(resp)
+                if resp.status >= 400:
+                    raise JournalError(_error_message(resp.status, body))
+                return body
+        raise AuthError("Журнал не принимает вход — попробуйте /login заново.")
+
+    # --- Профиль ---------------------------------------------------------------
+
+    async def user_info(self, refresh: bool = False) -> dict:
+        if self._user_info is None or refresh:
+            body = await self._request("GET", "settings/user-info")
+            self._user_info = body if isinstance(body, dict) else {}
+        return self._user_info
+
+    async def group_id(self) -> int | None:
+        try:
+            return (await self.user_info()).get("current_group_id")
+        except JournalError:
+            return None
+
+    # --- Домашние задания --------------------------------------------------------
+
+    async def homework_counts(self, type_: int = HOMEWORK) -> dict[int, int]:
+        """Счётчики по статусам: {CURRENT: 3, OVERDUE: 1, ...}."""
+        body = await self._request(
+            "GET", "count/homework", params={"type": type_, "group_id": await self.group_id()}
+        )
+        counts: dict[int, int] = {}
+        for row in body if isinstance(body, list) else []:
+            if isinstance(row, dict) and "counter_type" in row:
+                counts[int(row["counter_type"])] = int(row.get("counter") or 0)
+        return counts
+
+    async def homework(self, status: int, type_: int = HOMEWORK, page: int = 1) -> HomeworkPage:
+        body = await self._request(
+            "GET",
+            "homework/operations/list",
+            params={
+                "page": page,
+                "status": status,
+                "type": type_,
+                "group_id": await self.group_id(),
+            },
+        )
+        total = None
+        if isinstance(body, dict):
+            items = body.get("data") or []
+            meta = body.get("_meta") or {}
+            total = meta.get("totalPages") or meta.get("pageCount")
+        else:
+            items = body or []
+        return HomeworkPage([i for i in items if isinstance(i, dict)], page, total)
+
+    async def submit(
+        self,
+        homework_id: int,
+        answer_text: str | None,
+        file: DownloadedFile | None,
+        spent_minutes: int,
+    ) -> Any:
+        """Сдаёт ДЗ: текст ответа и/или один файл, как кнопка «Загрузить» на сайте."""
+        hours, minutes = divmod(max(spent_minutes, 0), 60)
+
+        def form() -> aiohttp.FormData:
+            data = aiohttp.FormData()
+            data.add_field("id", str(homework_id))
+            data.add_field("spentTimeHour", f"{min(hours, 99):02d}")
+            data.add_field("spentTimeMin", f"{minutes:02d}")
+            if answer_text:
+                data.add_field("answerText", answer_text)
+            if file:
+                data.add_field(
+                    "file",
+                    file.data,
+                    filename=file.name,
+                    content_type=mimetypes.guess_type(file.name)[0] or "application/octet-stream",
+                )
+            return data
+
+        return await self._request("POST", "homework/operations/create", form=form)
+
+    async def delete_answer(self, answer_id: int) -> Any:
+        """Удаляет свою сданную работу (id из homework_stud), пока её не проверили."""
+        return await self._request("POST", "homework/operations/delete", json={"id": answer_id})
+
+    # --- Расписание и оценки -------------------------------------------------------
+
+    async def schedule(self, day: date) -> list[dict]:
+        body = await self._request(
+            "GET", "schedule/operations/get-by-date", params={"date_filter": day.isoformat()}
+        )
+        lessons = body if isinstance(body, list) else []
+        return sorted(
+            (x for x in lessons if isinstance(x, dict)),
+            key=lambda x: (x.get("lesson") or 0, x.get("started_at") or ""),
+        )
+
+    async def visits(self) -> list[dict]:
+        """Посещения и оценки по парам."""
+        body = await self._request("GET", "progress/operations/student-visits")
+        if isinstance(body, dict):
+            body = list(body.values())
+        return [x for x in body or [] if isinstance(x, dict)]
+
+    # --- Файлы ------------------------------------------------------------------------
+
+    def _file_urls(self, path: str) -> list[str]:
+        if path.startswith(("http://", "https://")):
+            return [path]
+        api = urlsplit(self.api_url)
+        rel = path.lstrip("/")
+        return [f"{api.scheme}://{api.netloc}/{rel}", f"{JOURNAL_URL}/{rel}"]
+
+    async def download(self, path: str, name: str | None = None) -> DownloadedFile:
+        last_error = "файл не найден"
+        for url in self._file_urls(path):
+            # Файлы обычно лежат на fs.top-academy.ru и открываются без токена,
+            # но на всякий случай сначала пробуем с ним.
+            for auth in (True, False):
+                try:
+                    async with self.http.get(url, headers=self._headers(auth=auth)) as resp:
+                        ctype = resp.headers.get("Content-Type", "")
+                        if resp.status != 200 or ctype.startswith("text/html"):
+                            last_error = f"ответ {resp.status}"
+                            continue
+                        if (resp.content_length or 0) > MAX_DOWNLOAD:
+                            raise JournalError("Файл больше 50 МБ — Telegram не даст его отправить.")
+                        data = bytearray()
+                        async for chunk in resp.content.iter_chunked(64 * 1024):
+                            data += chunk
+                            if len(data) > MAX_DOWNLOAD:
+                                raise JournalError("Файл больше 50 МБ — Telegram не даст его отправить.")
+                        filename = (
+                            name
+                            or (resp.content_disposition and resp.content_disposition.filename)
+                            or unquote(os.path.basename(urlsplit(url).path))
+                            or "file"
+                        )
+                        if not os.path.splitext(filename)[1]:
+                            ext = mimetypes.guess_extension(ctype.split(";")[0].strip())
+                            filename += ext or ""
+                        return DownloadedFile(filename, bytes(data))
+                except aiohttp.ClientError as e:
+                    last_error = str(e)
+        raise JournalError(f"Не удалось скачать файл ({last_error}).")
+
+    def file_url(self, path: str) -> str:
+        return self._file_urls(path)[0]

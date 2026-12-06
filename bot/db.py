@@ -28,6 +28,31 @@ class Store:
                 channel_message_id INTEGER
             )"""
         )
+        self.conn.execute(
+            """CREATE TABLE IF NOT EXISTS journal_accounts (
+                tg_user_id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL,
+                password_enc TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )"""
+        )
+        # Какие задания и оценки пользователь уже видел — чтобы уведомлять только о новых.
+        self.conn.execute(
+            """CREATE TABLE IF NOT EXISTS journal_seen (
+                tg_user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                item_id INTEGER NOT NULL,
+                PRIMARY KEY (tg_user_id, kind, item_id)
+            )"""
+        )
+        self.conn.execute(
+            """CREATE TABLE IF NOT EXISTS journal_settings (
+                tg_user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                PRIMARY KEY (tg_user_id, name)
+            )"""
+        )
         self.conn.commit()
 
     def add(self, text: str, topic: str, sources: list[str]) -> int:
@@ -64,3 +89,65 @@ class Store:
             (limit,),
         ).fetchall()
         return [Post(r[0], r[1], r[2], [s for s in r[3].split("\n") if s], r[4]) for r in rows]
+
+    # --- Журнал -------------------------------------------------------------------
+
+    def save_journal_account(self, tg_user_id: int, username: str, password_enc: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO journal_accounts (tg_user_id, username, password_enc, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (tg_user_id, username, password_enc, int(time.time())),
+        )
+        self.conn.execute("DELETE FROM journal_seen WHERE tg_user_id = ?", (tg_user_id,))
+        self.conn.commit()
+
+    def journal_account(self, tg_user_id: int) -> tuple[str, str] | None:
+        row = self.conn.execute(
+            "SELECT username, password_enc FROM journal_accounts WHERE tg_user_id = ?",
+            (tg_user_id,),
+        ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def delete_journal_account(self, tg_user_id: int) -> None:
+        self.conn.execute("DELETE FROM journal_accounts WHERE tg_user_id = ?", (tg_user_id,))
+        self.conn.execute("DELETE FROM journal_seen WHERE tg_user_id = ?", (tg_user_id,))
+        self.conn.commit()
+
+    def journal_user_ids(self) -> list[int]:
+        return [r[0] for r in self.conn.execute("SELECT tg_user_id FROM journal_accounts")]
+
+    def journal_seen(self, tg_user_id: int, kind: str) -> set[int]:
+        rows = self.conn.execute(
+            "SELECT item_id FROM journal_seen WHERE tg_user_id = ? AND kind = ?", (tg_user_id, kind)
+        )
+        return {r[0] for r in rows}
+
+    def add_journal_seen(self, tg_user_id: int, kind: str, item_ids: list[int]) -> None:
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO journal_seen (tg_user_id, kind, item_id) VALUES (?, ?, ?)",
+            [(tg_user_id, kind, i) for i in item_ids],
+        )
+        self.conn.commit()
+
+    def journal_settings(self, tg_user_id: int, defaults: dict[str, bool]) -> dict[str, bool]:
+        settings = dict(defaults)
+        rows = self.conn.execute(
+            "SELECT name, enabled FROM journal_settings WHERE tg_user_id = ?", (tg_user_id,)
+        )
+        for name, enabled in rows:
+            if name in settings:
+                settings[name] = bool(enabled)
+        return settings
+
+    def set_journal_setting(self, tg_user_id: int, name: str, enabled: bool) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO journal_settings (tg_user_id, name, enabled) VALUES (?, ?, ?)",
+            (tg_user_id, name, int(enabled)),
+        )
+        self.conn.commit()
+
+    def clear_journal_seen(self, tg_user_id: int, kind: str) -> None:
+        self.conn.execute(
+            "DELETE FROM journal_seen WHERE tg_user_id = ? AND kind = ?", (tg_user_id, kind)
+        )
+        self.conn.commit()
