@@ -168,8 +168,27 @@ main() {
     echo "Ключ Claude (console.anthropic.com) — только если нужны посты-новости в канал."
     ask "ANTHROPIC_API_KEY"
     ANTHROPIC_KEY="$REPLY"
-    ask "Часовой пояс" "Europe/Moscow"
-    TIMEZONE="$REPLY"
+    echo "Часовой пояс (для расписания и сводок):"
+    echo "  1 — Калининград (UTC+2)      6 — Красноярск (UTC+7)"
+    echo "  2 — Москва (UTC+3)           7 — Иркутск (UTC+8)"
+    echo "  3 — Самара (UTC+4)           8 — Якутск (UTC+9)"
+    echo "  4 — Екатеринбург (UTC+5)     9 — Владивосток (UTC+10)"
+    echo "  5 — Омск (UTC+6)            10 — Новосибирск (UTC+7)"
+    ask "Номер (или название вроде Asia/Yekaterinburg)" "2"
+    case "$REPLY" in
+      1) TIMEZONE="Europe/Kaliningrad" ;;
+      2) TIMEZONE="Europe/Moscow" ;;
+      3) TIMEZONE="Europe/Samara" ;;
+      4) TIMEZONE="Asia/Yekaterinburg" ;;
+      5) TIMEZONE="Asia/Omsk" ;;
+      6) TIMEZONE="Asia/Krasnoyarsk" ;;
+      7) TIMEZONE="Asia/Irkutsk" ;;
+      8) TIMEZONE="Asia/Yakutsk" ;;
+      9) TIMEZONE="Asia/Vladivostok" ;;
+      10) TIMEZONE="Asia/Novosibirsk" ;;
+      # Город или «UTC+5» бот тоже поймёт сам.
+      *) TIMEZONE="$REPLY" ;;
+    esac
 
     if [ -f .env ] && grep -q '^JOURNAL_SECRET=.\+' .env; then
       # Старый ключ оставляем, иначе сохранённые пароли не расшифруются.

@@ -56,7 +56,7 @@ log = logging.getLogger(__name__)
 router = Router(name="journal")
 
 # Меняется с каждым обновлением: по ней видно, что на сервере свежая версия (/check, /help).
-BOT_VERSION = "2026-12-07.3"
+BOT_VERSION = "2026-12-07.4"
 
 STATUS_TITLES = {
     CURRENT: "📝 Текущие",
@@ -594,7 +594,10 @@ async def kb_settings(message: Message, state: FSMContext, cfg: Config, store: S
 async def run_check(client: JournalClient, cfg: Config) -> str:
     """Проверяет по шагам, что отвечает журнал. Показывает только «работает / ошибка» и
     названия полей — без оценок, имён и паролей, чтобы скриншот можно было переслать."""
-    lines = [f"🩺 <b>Проверка связи с журналом</b>\nВерсия бота: {BOT_VERSION}\n"]
+    lines = [
+        f"🩺 <b>Проверка связи с журналом</b>\nВерсия бота: {BOT_VERSION}\n"
+        f"Часовой пояс: {cfg.timezone}, сейчас {datetime.now(ZoneInfo(cfg.timezone)):%d.%m %H:%M}\n"
+    ]
 
     async def step(title: str, action) -> None:
         started = time.monotonic()
@@ -617,7 +620,8 @@ async def run_check(client: JournalClient, cfg: Config) -> str:
 
     async def counts():
         found = await client.homework_counts(HOMEWORK)
-        return ", ".join(f"{STATUS_TITLES.get(k, k)}: {v}" for k, v in sorted(found.items())) or "пусто"
+        names = {**STATUS_TITLES, 4: "Всего", 5: "🗑 Удалённые"}
+        return ", ".join(f"{names.get(k, k)}: {v}" for k, v in sorted(found.items())) or "пусто"
 
     def homework_step(status: int, type_: int):
         async def action():

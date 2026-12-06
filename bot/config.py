@@ -1,6 +1,9 @@
+import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
@@ -12,6 +15,56 @@ def _required(name: str) -> str:
     if not value:
         raise SystemExit(f"Не задана переменная окружения {name} (см. .env.example)")
     return value
+
+
+# Города России → часовой пояс. Ищем по началу слова, чтобы понимать и опечатки
+# («Екатеренбург»), и падежи.
+CITY_ZONES = (
+    (("калининград",), "Europe/Kaliningrad"),
+    (("москв", "мск", "петербург", "питер", "спб", "казан", "нижн", "воронеж", "ростов",
+      "краснодар", "сочи", "волгоград", "ярослав", "тул", "минск", "крым", "симферопол"), "Europe/Moscow"),
+    (("самар", "ижевск", "ульяновск", "саратов", "астрахан"), "Europe/Samara"),
+    (("екатер", "екб", "челябинск", "уф", "перм", "тюмен", "оренбург", "курган", "сургут"), "Asia/Yekaterinburg"),
+    (("омск",), "Asia/Omsk"),
+    (("новосиб", "барнаул", "томск", "кемеров", "новокузнецк"), "Asia/Novosibirsk"),
+    (("красноярск", "абакан", "кызыл"), "Asia/Krasnoyarsk"),
+    (("иркутск", "улан-удэ", "улан удэ"), "Asia/Irkutsk"),
+    (("якутск", "чита", "благовещенск"), "Asia/Yakutsk"),
+    (("владивосток", "хабаровск"), "Asia/Vladivostok"),
+    (("магадан", "сахалин", "южно-сахалинск"), "Asia/Magadan"),
+    (("камчат", "петропавловск-камчатский"), "Asia/Kamchatka"),
+)
+
+
+def resolve_timezone(value: str) -> str:
+    """Часовой пояс из того, что ввёл человек: «Europe/Moscow», «Екатеринбург», «UTC+5», «МСК+2»."""
+    raw = (value or "").strip()
+    try:
+        ZoneInfo(raw)
+        return raw
+    except (ZoneInfoNotFoundError, ValueError):
+        pass
+    text = raw.lower().replace("ё", "е")
+    for prefixes, zone in CITY_ZONES:
+        if any(re.search(r"(^|[^а-я])" + re.escape(p), text) for p in prefixes):
+            if zone == "Europe/Moscow" and re.search(r"мск\s*[+-]", text):
+                break  # «МСК+2» — смещение от Москвы, посчитаем ниже
+            return zone
+    match = re.search(r"(utc|gmt|мск)?\s*([+-])\s*(\d{1,2})", text)
+    if match:
+        hours = int(match.group(3)) * (1 if match.group(2) == "+" else -1)
+        if match.group(1) == "мск":
+            hours += 3
+        if hours == 0:
+            return "UTC"
+        if -12 <= hours <= 14:
+            # В базе часовых поясов знак у Etc/GMT обратный: Etc/GMT-5 — это UTC+5.
+            return f"Etc/GMT{'-' if hours > 0 else '+'}{abs(hours)}"
+    logging.getLogger(__name__).warning(
+        "Не понял часовой пояс TIMEZONE=%r, использую Europe/Moscow. "
+        "Впишите, например, Asia/Yekaterinburg.", raw
+    )
+    return "Europe/Moscow"
 
 
 def _ids(value: str) -> frozenset[int]:
@@ -57,7 +110,7 @@ class Config:
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY", "").strip() or None,
             channel_id=os.getenv("CHANNEL_ID", "").strip() or None,
             post_times=times,
-            timezone=os.getenv("TIMEZONE", "Europe/Moscow"),
+            timezone=resolve_timezone(os.getenv("TIMEZONE", "Europe/Moscow")),
             model=os.getenv("CLAUDE_MODEL", "claude-opus-5-5"),
             effort=os.getenv("CLAUDE_EFFORT", "medium"),
             style_path=Path(os.getenv("STYLE_FILE", "prompts/channel.md")),
