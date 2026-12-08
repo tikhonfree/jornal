@@ -35,8 +35,14 @@ OVERDUE, CHECKED, ON_REVIEW, CURRENT, DELETED = 0, 1, 2, 3, 5
 HOMEWORK, LAB = 0, 1
 
 
+# Паузы перед повторами, если сервер журнала ответил 5xx.
+SERVER_RETRY_DELAYS = (1.5, 4.0)
+
+
 class JournalError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class AuthError(JournalError):
@@ -173,7 +179,11 @@ class JournalClient:
             await self._relogin(None)
         if params:
             params = {k: v for k, v in params.items() if v is not None}
-        for attempt in range(2):
+        relogged = False
+        # Сбои сервера журнала (5xx) обычно разовые — чтение повторяем с паузой.
+        # Отправку (POST) не повторяем: работа могла уже сохраниться.
+        retry_delays = list(SERVER_RETRY_DELAYS) if method == "GET" else []
+        while True:
             token = self._token
             async with self.http.request(
                 method,
@@ -184,14 +194,21 @@ class JournalClient:
                 data=form() if form else None,
                 headers=self._headers(),
             ) as resp:
-                if resp.status in (401, 403) and attempt == 0:
+                if resp.status in (401, 403):
+                    if relogged:
+                        raise AuthError("Журнал не принимает вход — попробуйте /login заново.")
+                    relogged = True
                     await self._relogin(token)
                     continue
                 body = await _read_json(resp)
+                if resp.status >= 500 and retry_delays:
+                    log.warning("%s %s: журнал ответил %s, повторяю", method, path, resp.status)
+                    await asyncio.sleep(retry_delays.pop(0))
+                    continue
                 if resp.status >= 400:
-                    raise JournalError(_error_message(resp.status, body))
+                    log.warning("%s %s: журнал ответил %s: %s", method, path, resp.status, body)
+                    raise JournalError(_error_message(resp.status, body), resp.status)
                 return body
-        raise AuthError("Журнал не принимает вход — попробуйте /login заново.")
 
     # --- Профиль ---------------------------------------------------------------
 

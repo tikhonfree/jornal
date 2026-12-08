@@ -56,7 +56,9 @@ log = logging.getLogger(__name__)
 router = Router(name="journal")
 
 # Меняется с каждым обновлением: по ней видно, что на сервере свежая версия (/check, /help).
-BOT_VERSION = "2026-12-07.4"
+BOT_VERSION = "2026-12-08.1"
+# Меняется только когда есть что показать пользователям: от него зависит рассылка UPDATE_TEXT.
+ANNOUNCE_VERSION = "2026-12-07.4"
 
 STATUS_TITLES = {
     CURRENT: "📝 Текущие",
@@ -476,6 +478,12 @@ async def journal_failed(event: ErrorEvent) -> None:
     exc = event.exception
     if isinstance(exc, AuthError):
         text = f"🔐 {exc}\nВойдите заново: /login"
+    elif isinstance(exc, JournalError) and (exc.status or 0) >= 500:
+        text = (
+            f"⚠️ Сайт журнала сейчас сбоит (ошибка {exc.status}) — это на стороне академии, "
+            "бот трижды пробовал. Попробуйте через пару минут.\n"
+            "Если не проходит долго — нажмите «🩺 Проверка» и пришлите результат."
+        )
     elif isinstance(exc, JournalError):
         text = f"⚠️ {exc}"
     else:
@@ -1641,7 +1649,7 @@ UPDATE_TEXT = (
 
 async def announce_update(bot: Bot, cfg: Config, store: Store, hub: JournalHub) -> None:
     """После обновления один раз присылаем каждому новую клавиатуру и что изменилось."""
-    marker = zlib.crc32(BOT_VERSION.encode())
+    marker = zlib.crc32(ANNOUNCE_VERSION.encode())
     await asyncio.sleep(5)
     for user_id in store.journal_user_ids():
         if not cfg.can_use_journal(user_id) or (store.is_blocked(user_id) and not cfg.is_admin(user_id)):
