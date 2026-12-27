@@ -15,7 +15,7 @@ import zlib
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from . import widget
+from . import widget, grades
 import aiohttp
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
@@ -57,10 +57,7 @@ log = logging.getLogger(__name__)
 router = Router(name="journal")
 
 # Меняется с каждым обновлением: по ней видно, что на сервере свежая версия (/check, /help).
-BOT_VERSION = "2026-12-08.1"
-# Меняется только когда есть что показать пользователям: от него зависит рассылка UPDATE_TEXT.
-ANNOUNCE_VERSION = "2026-12-07.4"
-
+BOT_VERSION = "2026-12-27.1"
 STATUS_TITLES = {
     CURRENT: "📝 Текущие",
     OVERDUE: "⏰ Просроченные",
@@ -73,6 +70,7 @@ TYPE_TITLES = {HOMEWORK: "домашние задания", LAB: "лаборат
 NOTIFY_OPTIONS = {
     "homework": "🆕 Новые домашние задания",
     "labs": "🧪 Новые лабораторные",
+    "weekly": "📊 Итоги недели по воскресеньям в 20:00",
     "marks": "⭐ Новые оценки",
     "checked": "✅ ДЗ проверено (оценка и комментарий)",
     "deadlines": "⏰ Напоминание о дедлайне за сутки",
@@ -85,6 +83,7 @@ NOTIFY_DEFAULTS = {name: True for name in NOTIFY_OPTIONS}
 NOTIFY_KINDS = {
     "homework": ["new0"],
     "labs": ["new1"],
+    "weekly": [],
     "marks": ["marks"],
     "checked": ["checked0", "checked1"],
     "deadlines": [],
@@ -507,6 +506,7 @@ BTN_TOMORROW = "🌙 Что на завтра"
 BTN_HW = "📝 Домашки"
 BTN_SUBMIT = "📤 Сдать домашку"
 BTN_SCHEDULE = "📅 Расписание"
+BTN_CALC = "🧮 Калькулятор оценок"
 BTN_MARKS = "⭐ Оценки"
 BTN_MENU = "📚 Меню журнала"
 BTN_SETTINGS = "⚙️ Уведомления"
@@ -527,6 +527,7 @@ def main_keyboard(cfg: Config, user_id: int, logged_in: bool) -> ReplyKeyboardMa
         rows.append([KeyboardButton(text=BTN_TOMORROW, style="primary")])
         rows.append([KeyboardButton(text=BTN_HW), KeyboardButton(text=BTN_SUBMIT, style="success")])
         rows.append([KeyboardButton(text=BTN_SCHEDULE), KeyboardButton(text=BTN_MARKS)])
+        rows.append([KeyboardButton(text=BTN_CALC)])
         rows.append([KeyboardButton(text=BTN_MENU), KeyboardButton(text=BTN_SETTINGS)])
     else:
         rows.append([KeyboardButton(text=BTN_LOGIN, style="success")])
@@ -560,6 +561,72 @@ def keyboard_for(message: Message, cfg: Config, hub: JournalHub) -> ReplyKeyboar
 
 # Эти кнопки срабатывают в любой момент, даже посреди сдачи работы или входа:
 # нажатие отменяет начатое и выполняет команду.
+class Calculator(StatesGroup):
+    target = State()
+
+
+async def grade_groups(client):
+    groups = {}
+    for visit in await client.visits():
+        name = str(visit.get("spec_name") or "Без предмета")
+        day = parse_date(visit.get("date_visit"))
+        for _, raw in visit_marks(visit):
+            value = grades.goal(raw)
+            if value is not None:
+                groups.setdefault(name, []).append((day, value))
+    return groups
+
+
+def subject_key(name):
+    return hashlib.sha256(name.encode()).hexdigest()[:24]
+
+
+@router.message(Command("calc"))
+@router.message(F.text == BTN_CALC)
+async def calculator(message: Message, state: FSMContext, hub: JournalHub):
+    if message.chat.type != ChatType.PRIVATE:
+        await message.answer("Откройте /calc в личном чате с ботом.")
+        return
+    await state.clear()
+    client = await require_client(message, hub)
+    if not client:
+        return
+    groups = await grade_groups(client)
+    if not groups:
+        await message.answer("В журнале пока нет оценок от 1 до 5.")
+        return
+    names = sorted(groups)
+    for i in range(0, len(names), 50):
+        kb = InlineKeyboardBuilder()
+        for name in names[i:i+50]:
+            avg = grades.average([v for _, v in groups[name]])
+            kb.button(text=f"{name[:50]} · {grades.fmt(avg)}", callback_data="calc:" + subject_key(name))
+        kb.adjust(1)
+        await message.answer("🧮 Выберите предмет", reply_markup=kb.as_markup())
+
+
+@router.callback_query(F.data.startswith("calc:"))
+async def pick_grade(callback: CallbackQuery, state: FSMContext, hub: JournalHub):
+    if not callback.message or callback.message.chat.type != ChatType.PRIVATE:
+        await callback.answer("Используйте /calc в личке.")
+        return
+    await callback.answer()
+    client = await require_client(callback, hub)
+    if not client:
+        return
+    groups = await grade_groups(client)
+    name = next((n for n in groups if subject_key(n) == callback.data[5:]), None)
+    if not name:
+        await callback.message.answer("Список изменился. Откройте /calc заново.")
+        return
+    await state.clear()
+    await state.set_state(Calculator.target)
+    await state.set_data({"subject": name})
+    avg = grades.average([v for _, v in groups[name]])
+    await callback.message.answer(f"<b>{html.escape(name[:100])}</b> · сейчас {grades.fmt(avg)}\n"
+                                  "Какой средний балл хотите? Напишите число от 1 до 5, например 4,65.\n/cancel — отмена.")
+
+
 @router.message(Command("widget", "widget_off"))
 @router.message(F.text == BTN_WIDGET)
 async def widget_link(message: Message, state: FSMContext, hub: JournalHub, cfg: Config):
@@ -748,6 +815,22 @@ async def logout_cmd(message: Message, state: FSMContext, cfg: Config, hub: Jour
         "🚪 Вы вышли из журнала, логин и пароль удалены из бота.",
         reply_markup=keyboard_for(message, cfg, hub),
     )
+
+
+@router.message(Calculator.target, F.text, ~F.text.startswith("/"))
+async def calculate_goal(message: Message, state: FSMContext, hub: JournalHub):
+    target = grades.goal(message.text)
+    if target is None:
+        await message.answer("Введите число от 1 до 5, например 4,5 или 4.75. Отмена — /cancel.")
+        return
+    client = await require_client(message, hub)
+    if not client:
+        await state.clear()
+        return
+    name = (await state.get_data())["subject"]
+    values = [v for _, v in (await grade_groups(client)).get(name, [])]
+    await state.clear()
+    await message.answer(grades.result(name, values, target) if values else "Оценки изменились. Откройте /calc заново.")
 
 
 @router.message(StateFilter(JournalLogin.username), F.text, ~F.text.startswith("/"))
@@ -1640,6 +1723,21 @@ async def send_digests(bot: Bot, cfg: Config, store: Store, hub: JournalHub, now
         if not cfg.can_use_journal(user_id) or (store.is_blocked(user_id) and not cfg.is_admin(user_id)):
             continue
         settings = store.journal_settings(user_id, NOTIFY_DEFAULTS)
+        if (settings["weekly"] and now.weekday() == 6 and now.hour >= 20
+                and today not in store.journal_seen(user_id, "weekly")
+                and store.journal_value(user_id, "weekly_retry", 0) <= int(now.timestamp())):
+            store.set_journal_value(user_id, "weekly_retry", int(now.timestamp()) + 900)
+            try:
+                client = hub.client(user_id)
+                if client:
+                    text = grades.report(await grade_groups(client), now.date())
+                    if client is not hub.client(user_id):
+                        continue
+                    if text:
+                        await bot.send_message(user_id, fit(text))
+                    store.add_journal_seen(user_id, "weekly", [today])
+            except Exception:
+                log.exception("Ошибка итогов недели для %s", user_id)
         for summary in SUMMARIES.values():
             if not settings[summary.name] or now.hour != summary.hour(store, user_id):
                 continue
@@ -1663,29 +1761,28 @@ async def send_digests(bot: Bot, cfg: Config, store: Store, hub: JournalHub, now
 
 
 UPDATE_TEXT = (
-    "🆕 <b>Бот обновился!</b>\n\n"
-    "👇 Внизу экрана теперь кнопки — команды вводить не нужно:\n"
-    "🌙 <b>Что на завтра</b> — уроки и какие домашки сделать\n"
-    "📤 <b>Сдать домашку</b> — выберите задание и пришлите файл\n"
-    "📝 Домашки · 📅 Расписание · ⭐ Оценки\n\n"
-    "💡 Сделали домашку? Просто пришлите файл или фото в этот чат — бот спросит, "
-    "к какому заданию, и отправит в журнал.\n"
-    "Если что-то не работает — нажмите 🩺 <b>Проверка</b>."
+    "🆕 <b>Что нового в Jornal</b>\n\n"
+    "🧮 <b>Калькулятор оценок</b> — нажмите /calc, выберите предмет и напишите цель, например 4,6. "
+    "Бот посчитает два варианта — сколько понадобится пятёрок или четвёрок.\n\n"
+    "📊 <b>Итоги недели</b> — по воскресеньям в 20:00 показываем оценки за неделю "
+    "и изменение среднего балла по предметам, где были оценки. Отключить можно в /settings.\n\n"
+    "Для работы с оценками нужен вход в журнал через /login."
 )
 
 
 async def announce_update(bot: Bot, cfg: Config, store: Store, hub: JournalHub) -> None:
     """После обновления один раз присылаем каждому новую клавиатуру и что изменилось."""
-    marker = zlib.crc32(ANNOUNCE_VERSION.encode())
+    marker = zlib.crc32(UPDATE_TEXT.encode())
     await asyncio.sleep(5)
-    for user_id in store.journal_user_ids():
-        if not cfg.can_use_journal(user_id) or (store.is_blocked(user_id) and not cfg.is_admin(user_id)):
+    linked = set(store.journal_user_ids())
+    for user_id in sorted(linked | store.known_users()):
+        if not cfg.can_use_journal(user_id) or store.is_blocked(user_id):
             continue
         if marker in store.journal_seen(user_id, "version"):
             continue
-        store.add_journal_seen(user_id, "version", [marker])
         try:
-            await bot.send_message(user_id, UPDATE_TEXT, reply_markup=main_keyboard(cfg, user_id, True))
+            await bot.send_message(user_id, UPDATE_TEXT, reply_markup=main_keyboard(cfg, user_id, user_id in linked))
+            store.add_journal_seen(user_id, "version", [marker])
         except TelegramAPIError as e:
             log.info("Не удалось сообщить %s об обновлении: %s", user_id, e)
         await asyncio.sleep(0.1)
@@ -1699,6 +1796,7 @@ async def set_commands(bot: Bot, cfg: Config) -> None:
         BotCommand(command="hw", description="Текущие домашние задания"),
         BotCommand(command="tomorrow", description="Что на завтра: уроки и домашки"),
         BotCommand(command="schedule", description="Расписание (можно «/schedule завтра»)"),
+        BotCommand(command="calc", description="Калькулятор оценок"),
         BotCommand(command="marks", description="Оценки"),
         BotCommand(command="settings", description="Настройки уведомлений"),
         BotCommand(command="submit", description="Сдать домашку"),

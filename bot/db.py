@@ -113,7 +113,7 @@ class Store:
             " VALUES (?, ?, ?, ?)",
             (tg_user_id, username, password_enc, int(time.time())),
         )
-        self.conn.execute("DELETE FROM journal_seen WHERE tg_user_id = ?", (tg_user_id,))
+        self.conn.execute("DELETE FROM journal_seen WHERE tg_user_id = ? AND kind != 'version'", (tg_user_id,))
         self.conn.commit()
 
     def journal_account(self, tg_user_id: int) -> tuple[str, str] | None:
@@ -125,8 +125,12 @@ class Store:
 
     def delete_journal_account(self, tg_user_id: int) -> None:
         self.conn.execute("DELETE FROM journal_accounts WHERE tg_user_id = ?", (tg_user_id,))
-        self.conn.execute("DELETE FROM journal_seen WHERE tg_user_id = ?", (tg_user_id,))
+        self.conn.execute("DELETE FROM journal_seen WHERE tg_user_id = ? AND kind != 'version'", (tg_user_id,))
         self.conn.commit()
+
+    def known_users(self) -> set[int]:
+        return {r[0] for r in self.conn.execute("SELECT tg_user_id FROM bot_users")}
+
 
     def journal_user_ids(self) -> list[int]:
         return [r[0] for r in self.conn.execute("SELECT tg_user_id FROM journal_accounts")]
