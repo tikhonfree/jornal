@@ -15,6 +15,7 @@ import zlib
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from . import widget
 import aiohttp
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
@@ -511,6 +512,7 @@ BTN_MENU = "📚 Меню журнала"
 BTN_SETTINGS = "⚙️ Уведомления"
 BTN_SITE = "🌐 Сайт журнала"
 BTN_LOGIN = "🔐 Войти в журнал"
+BTN_WIDGET = "📱 Добавить виджет"
 BTN_HELP = "❓ Помощь"
 BTN_USERS = "👥 Пользователи"
 BTN_CHECK = "🩺 Проверка"
@@ -535,6 +537,8 @@ def main_keyboard(cfg: Config, user_id: int, logged_in: bool) -> ReplyKeyboardMa
         extra.append(KeyboardButton(text=BTN_CHECK))
     if extra:
         rows.append(extra)
+    if logged_in and widget.URL:
+        rows.append([KeyboardButton(text=BTN_WIDGET)])
     last = [KeyboardButton(text=BTN_HELP)]
     if cfg.is_admin(user_id):
         last.append(KeyboardButton(text=BTN_USERS))
@@ -556,6 +560,29 @@ def keyboard_for(message: Message, cfg: Config, hub: JournalHub) -> ReplyKeyboar
 
 # Эти кнопки срабатывают в любой момент, даже посреди сдачи работы или входа:
 # нажатие отменяет начатое и выполняет команду.
+@router.message(Command("widget", "widget_off"))
+@router.message(F.text == BTN_WIDGET)
+async def widget_link(message: Message, state: FSMContext, hub: JournalHub, cfg: Config):
+    if message.chat.type != ChatType.PRIVATE or not widget.URL:
+        await message.answer("Виджет доступен в личке после настройки сервера.")
+        return
+    await state.clear()
+    if not await require_client(message, hub):
+        return
+    uid = message.from_user.id
+    if message.text.startswith("/widget_off"):
+        with hub.store.conn as db:
+            db.execute("DELETE FROM widgets WHERE uid=?", (uid,))
+        await message.answer("Доступ виджета отключён.")
+        return
+    key = widget.issue(hub.store, uid, "link")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Установить на iPhone", url=f"{widget.URL}/install#{key}")
+    await message.answer("Одноразовая ссылка действует 15 минут. Не пересылайте её. "
+                         "Подключение заменит предыдущий виджет. Отключить — /widget_off",
+                         reply_markup=kb.as_markup(), protect_content=True)
+
+
 @router.message(F.text == BTN_HW)
 async def kb_hw(message: Message, state: FSMContext, hub: JournalHub) -> None:
     await state.clear()

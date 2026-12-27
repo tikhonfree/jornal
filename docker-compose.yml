@@ -6,3 +6,15 @@ services:
     volumes:
       - ./data:/app/data
       - ./prompts:/app/prompts
+  widget-proxy:
+    profiles: ["widget"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    command: ["caddy", "reverse-proxy", "--from", "${WIDGET_URL:-https://localhost}", "--to", "bot:8787"]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - widget_tls:/data
+volumes:
+  widget_tls:

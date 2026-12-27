@@ -409,7 +409,9 @@ async def main() -> None:
     bot = Bot(cfg.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = build_dispatcher(cfg, store, writer, hub)
 
+    from . import widget
     await hub.start()
+    server = await widget.start(hub, cfg) if cfg.journal_enabled and widget.URL else None
     tasks = []
     if writer is not None:
         tasks.append(asyncio.create_task(scheduler(bot, cfg, store, writer)))
@@ -425,4 +427,6 @@ async def main() -> None:
     finally:
         for task in tasks:
             task.cancel()
+        if server:
+            await server.cleanup()
         await hub.close()

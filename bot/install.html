@@ -1,0 +1,22 @@
+<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jornal · Расписание</title>
+<style>body{background:#121219;color:#fff;font:17px/1.48 system-ui;margin:9vh auto;padding:20px;max-width:480px}small,a{color:#8ed6ff}button{background:#8ed6ff;border:none;border-radius:16px;padding:15px;font:bold 17px system-ui;width:100%}textarea{width:100%;height:90px}</style>
+<small>JORNAL　 /　 iOS</small><h1>Расписание</h1>
+<p>1. Установите <a rel="noreferrer" href="https://apps.apple.com/app/id1405459188">Scriptable</a> из App Store.</p>
+<p>2. Скопируйте личный скрипт. Не пересылайте его другим людям.</p>
+<button id="copy">Скопировать скрипт</button>
+<textarea hidden readonly id="src">SCRIPT_SOURCE</textarea>
+<p>3. В Scriptable нажмите +, вставьте код и назовите скрипт Jornal. Нажмите ▶ для подключения.</p>
+<p>4. На экране «Домой» добавьте средний виджет Scriptable. Удерживайте его → Изменить виджет → Script → Jornal.</p>
+<script>
+const key=location.hash.slice(1), btn=document.querySelector('#copy'), box=document.querySelector('#src')
+if(!/^[a-zA-Z0-9_-]{43}$/.test(key)){
+ btn.disabled=true; btn.textContent='Запросите ссылку через /widget'
+}
+box.value=box.value.replace('PAIR_KEY',key)
+btn.onclick=async()=>{
+ try{await navigator.clipboard.writeText(box.value);btn.textContent='Скопировано ✓'}
+ catch{box.hidden=false;box.select();btn.textContent='Скопируйте выделенный код'}
+}
+</script></html>
