@@ -10,11 +10,13 @@ services:
     profiles: ["widget"]
     image: caddy:2-alpine
     restart: unless-stopped
-    command: ["caddy", "reverse-proxy", "--from", "${WIDGET_URL:-https://localhost}", "--to", "bot:8787"]
+    environment:
+      WIDGET_URL: "${WIDGET_URL:-https://localhost}"
     ports:
       - "80:80"
-      - "443:443"
+      - "${WIDGET_HTTPS_PORT:-443}:443"
     volumes:
       - widget_tls:/data
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
 volumes:
   widget_tls:

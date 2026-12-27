@@ -13,6 +13,12 @@ if URL and not re.fullmatch(r"https://[a-zA-Z0-9.-]+", URL):
     raise ValueError("WIDGET_URL должен иметь вид https://widget.example.org")
 
 
+port = int(os.getenv("WIDGET_HTTPS_PORT", "443"))
+if not 1 <= port <= 65535:
+    raise ValueError("Invalid WIDGET_HTTPS_PORT")
+if URL and port != 443:
+    URL += f":{port}"
+
 def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 

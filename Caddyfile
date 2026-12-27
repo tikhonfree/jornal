@@ -1,0 +1,11 @@
+{
+	auto_https disable_redirects
+}
+{$WIDGET_URL} {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+	reverse_proxy bot:8787
+}
